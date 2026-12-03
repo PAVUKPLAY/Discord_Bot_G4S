@@ -2,6 +2,7 @@ import discord
 import aiohttp
 import asyncio
 import logging
+import time
 from discord import FFmpegPCMAudio, PCMVolumeTransformer, ui
 from urllib.parse import urlparse
 from config import RADIO_VOICE_CHANNEL_ID, RADIO_TEXT_CHANNEL_ID, RADIO_DEFAULT_STATION, RADIO_DEFAULT_VOLUME
@@ -13,7 +14,7 @@ logger = logging.getLogger(__name__)
 RADIO_API_BASE = "https://de1.api.radio-browser.info/json"
 
 FFMPEG_OPTIONS = {
-    "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -timeout 30000000",
+    "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -rw_timeout 30000000",
     "options": "-vn"
 }
 
@@ -58,7 +59,8 @@ class RadioManager:
         self.control_messages = {}
         self.control_views = {}
         self.bot = None
-        self.stopping = set()
+        self.playback_ids = {}
+        self.fallback_guilds = set()
         self.retry_count = {}
         self.retry_tasks = {}
         self.volumes = {}
@@ -76,7 +78,7 @@ class RadioManager:
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.get(url, params=params, timeout=10) as resp:
-                    if resp.status != 200: return []
+                    resp.raise_for_status()
                     stations = await resp.json()
                     results = []
                     seen_names = set()
@@ -91,7 +93,8 @@ class RadioManager:
                         results.append({"name": name, "url": stream_url})
                         if len(results) >= 5: break
                     return results
-        except Exception:
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            logger.warning("Поиск радиостанции «%s» завершился ошибкой.", query, exc_info=True)
             return []
 
     async def resolve_station(self, query: str):
@@ -109,17 +112,22 @@ class RadioManager:
         if vc and vc.is_connected():
             if vc.channel.id != channel.id:
                 try: await vc.move_to(channel)
-                except: return None
+                except discord.DiscordException:
+                    logger.exception("Не удалось переместить радио в голосовой канал %s.", channel.id)
+                    return None
             return vc
         try:
             vc = await channel.connect(timeout=25, reconnect=True)
             self.voice_clients[guild_id] = vc
             return vc
-        except: return None
+        except Exception:
+            logger.exception("Не удалось подключить радио к голосовому каналу %s.", channel.id)
+            return None
 
     async def disconnect_voice(self, guild_id: int) -> str:
         vc = self.voice_clients.get(guild_id)
-        self.stopping.add(guild_id) 
+        self.playback_ids.pop(guild_id, None)
+        self.fallback_guilds.discard(guild_id)
         if vc and vc.is_connected():
             if vc.is_playing() or vc.is_paused(): vc.stop()
             await vc.disconnect()
@@ -138,34 +146,45 @@ class RadioManager:
             if channel: await channel.send(text)
         except: pass
 
-    def _after_play(self, error, guild_id: int, name: str, url: str):
-        if error is None: return
-        if guild_id in self.stopping:
-            self.stopping.discard(guild_id)
-            return
-        logger.warning(f"Поток '{name}' прервался: {error}. Пробую перезапустить...")
-        if (RADIO_DEFAULT_STATION and url == RADIO_DEFAULT_STATION) or name == RADIO_DEFAULT_STATION:
-            logger.warning("Станция по умолчанию недоступна. Включаю резервную.")
-            if self.bot:
-                asyncio.run_coroutine_threadsafe(self._play_fallback(guild_id), self.bot.loop)
-            return
-        self.current_stations.pop(guild_id, None)
-        if self.bot:
-            asyncio.run_coroutine_threadsafe(self._retry_stream(guild_id, name, url), self.bot.loop)
+    def _start_playback(self, vc, guild_id, name, url):
+        source = self._create_source(url, guild_id)
+        playback_id = object()
+        started_at = time.monotonic()
+        self.playback_ids[guild_id] = playback_id
+        try:
+            vc.play(source, after=lambda error: self.bot.loop.call_soon_threadsafe(
+                self._after_play, error, guild_id, name, url, playback_id, started_at
+            ))
+        except Exception:
+            self.playback_ids.pop(guild_id, None)
+            source.cleanup()
+            raise
 
-    async def _play_fallback(self, guild_id: int) -> bool:
+    def _after_play(self, error, guild_id, name, url, playback_id, started_at):
+        if self.playback_ids.get(guild_id) is not playback_id:
+            return
+        self.playback_ids.pop(guild_id, None)
+        if time.monotonic() - started_at >= 60:
+            self.retry_count[guild_id] = 0
+        logger.warning("Поток радио «%s» завершился (%s). Пробую восстановить.", name, error or "конец потока")
+        asyncio.create_task(self._retry_stream(guild_id, name, url))
+
+    async def _play_fallback(self, guild_id: int, failed_url: str | None = None) -> bool:
         logger.info(f"Запуск резервной станции: {FALLBACK_STATION}")
-        stations = await self.search_stations(FALLBACK_STATION)
+        stations = [station for station in await self.search_stations(FALLBACK_STATION)
+                    if station["url"] != failed_url]
         if stations:
             name = stations[0]["name"]
             url = stations[0]["url"]
-            self.current_stations[guild_id] = name
-            self.current_urls[guild_id] = url
             vc = self.voice_clients.get(guild_id)
             if vc and vc.is_connected():
                 try:
-                    source = self._create_source(url, guild_id)
-                    vc.play(source, after=lambda e: self._after_play(e, guild_id, name, url))
+                    self._start_playback(vc, guild_id, name, url)
+                    self.current_stations[guild_id] = name
+                    self.current_urls[guild_id] = url
+                    self.fallback_guilds.add(guild_id)
+                    self.retry_count[guild_id] = 0
+                    self.retry_tasks.pop(guild_id, None)
                     await self.update_control_panel(guild_id)
                     await self._notify(f"⚠️ Станция по умолчанию была недоступна. Включена резервная: **{name}**")
                     return True
@@ -196,18 +215,22 @@ class RadioManager:
                 if stations: url = stations[0]["url"]
 
             try:
-                source = self._create_source(url, guild_id)
-                vc.play(source, after=lambda e: self._after_play(e, guild_id, name, url))
+                self._start_playback(vc, guild_id, name, url)
                 self.current_stations[guild_id] = name
-                self.retry_count[guild_id] = 0
+                self.current_urls[guild_id] = url
+                self.retry_tasks.pop(guild_id, None)
                 await self.update_control_panel(guild_id)
                 await self._notify(f"🔄 Радио «{name}» перезапущено.")
                 return
-            except Exception: pass
-            
-        await self._notify(f"⚠️ Не удалось восстановить поток «{name}». Включаю резервную.")
-        await self._play_fallback(guild_id)
-        self.retry_count[guild_id] = 0
+            except Exception:
+                logger.exception("Не удалось перезапустить поток «%s».", name)
+
+        self.current_stations.pop(guild_id, None)
+        self.current_urls.pop(guild_id, None)
+        if guild_id not in self.fallback_guilds and await self._play_fallback(guild_id, url):
+            return
+        await self.update_control_panel(guild_id)
+        await self._notify(f"⚠️ Не удалось восстановить поток «{name}».")
 
     async def _reconnect_voice(self, guild_id: int):
         if not RADIO_VOICE_CHANNEL_ID: return
@@ -221,18 +244,23 @@ class RadioManager:
     async def play_url(self, guild_id: int, url: str, name: str, notify_channel_id: int = None) -> bool:
         vc = self.voice_clients.get(guild_id)
         if not vc or not vc.is_connected(): return False
+        retry_task = self.retry_tasks.pop(guild_id, None)
+        if retry_task and not retry_task.done():
+            retry_task.cancel()
         if vc.is_playing() or vc.is_paused():
-            self.stopping.add(guild_id)
+            self.playback_ids.pop(guild_id, None)
             vc.stop()
             await asyncio.sleep(0.2)
         try:
-            source = self._create_source(url, guild_id)
-            vc.play(source, after=lambda e: self._after_play(e, guild_id, name, url))
+            self._start_playback(vc, guild_id, name, url)
             self.current_stations[guild_id] = name
             self.current_urls[guild_id] = url
             self.retry_count[guild_id] = 0
+            self.fallback_guilds.discard(guild_id)
             return True
-        except: return False
+        except Exception:
+            logger.exception("Не удалось запустить радио «%s».", name)
+            return False
 
     async def set_volume(self, guild_id: int, percent: int) -> str:
         if percent < 0 or percent > 200: return "❌ Громкость должна быть 0–200%."
@@ -245,13 +273,23 @@ class RadioManager:
 
     async def auto_start(self, bot):
         self.bot = bot
-        if not get_status("radio_enabled", True) or not RADIO_VOICE_CHANNEL_ID: return
+        if not get_status("radio_enabled", True):
+            logger.info("Автозапуск радио отключён в настройках.")
+            return
+        if not RADIO_VOICE_CHANNEL_ID:
+            logger.warning("Радио не запущено: RADIO_VOICE_CHANNEL_ID не задан.")
+            return
         await bot.wait_until_ready()
         channel = bot.get_channel(RADIO_VOICE_CHANNEL_ID)
         if not channel:
             try: channel = await bot.fetch_channel(RADIO_VOICE_CHANNEL_ID)
-            except: return
-        
+            except discord.HTTPException:
+                logger.exception("Не удалось получить голосовой канал радио %s.", RADIO_VOICE_CHANNEL_ID)
+                return
+        if not isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
+            logger.warning("RADIO_VOICE_CHANNEL_ID указывает на неголосовой канал.")
+            return
+
         vc = await self.connect_voice(channel)
         if not vc: return
         guild_id = channel.guild.id
@@ -265,7 +303,8 @@ class RadioManager:
             resolved = await self.resolve_station(RADIO_DEFAULT_STATION)
             if resolved:
                 name, url = resolved
-                await self.play_url(guild_id, url, name, notify_channel_id=RADIO_TEXT_CHANNEL_ID)
+                if not await self.play_url(guild_id, url, name, notify_channel_id=RADIO_TEXT_CHANNEL_ID):
+                    await self._play_fallback(guild_id)
             else:
                 logger.warning(f"Станция по умолчанию '{RADIO_DEFAULT_STATION}' не найдена. Включаю резервную.")
                 await self._play_fallback(guild_id)

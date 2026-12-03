@@ -145,44 +145,71 @@ class CreateEventModal(ui.Modal, title='Создание смежки'):
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+        except discord.NotFound:
+            logger.warning("Взаимодействие %s истекло до создания смежки.", interaction.id)
+            return
+
+        try:
             if not ANNOUNCE_CHANNEL_ID:
-                await interaction.response.send_message('❌ Канал не настроен.', ephemeral=True); return
+                await interaction.followup.send('❌ Канал не настроен.', ephemeral=True); return
             if not re.match(r'^\d{2}\.\d{2}\.\d{4}$', self.date_input.value):
-                await interaction.response.send_message('❌ Неверный формат даты.', ephemeral=True); return
+                await interaction.followup.send('❌ Неверный формат даты.', ephemeral=True); return
             if not re.match(r'^\d{2}:\d{2}$', self.time_input.value):
-                await interaction.response.send_message('❌ Неверный формат времени.', ephemeral=True); return
+                await interaction.followup.send('❌ Неверный формат времени.', ephemeral=True); return
             try:
                 event_datetime = datetime.strptime(f"{self.date_input.value} {self.time_input.value}", "%d.%m.%Y %H:%M").replace(tzinfo=MSK)
             except ValueError:
-                await interaction.response.send_message('❌ Некорректная дата.', ephemeral=True); return
+                await interaction.followup.send('❌ Некорректная дата.', ephemeral=True); return
 
-            event_id = f"{int(datetime.now().timestamp())}"
-            events[event_id] = {
+            channel = interaction.guild.get_channel(ANNOUNCE_CHANNEL_ID)
+            if not channel:
+                await interaction.followup.send('❌ Канал не найден.', ephemeral=True)
+                return
+
+            event_id = str(interaction.id)
+            event = {
                 'title': self.title_input.value, 'date': self.date_input.value, 'time': self.time_input.value,
                 'datetime': event_datetime.isoformat(), 'participants': set(), 'non_participants': set(),
                 'message_id': None, 'channel_id': ANNOUNCE_CHANNEL_ID,
                 'reminded_24h': False, 'reminded_1h': False, 'reminded_start': False, 'is_cancelled': False
             }
-            save_events(events)
 
             embed = discord.Embed(title=f"📅 {self.title_input.value}", description=f"**Дата:** {self.date_input.value}\n**Время:** {self.time_input.value} (МСК)\n\n**Ставьте реакции:**\n✅ – буду участвовать\n❌ – не смогу", color=discord.Color.gold())
             embed.add_field(name="✅ Участники", value="Пока никого", inline=True)
             embed.add_field(name="❌ Не смогут", value="Пока никого", inline=True)
             embed.set_footer(text=f"G4S Командование • ID: {event_id} | Code by PAVUK")
 
-            channel = interaction.guild.get_channel(ANNOUNCE_CHANNEL_ID)
-            if not channel:
-                await interaction.response.send_message('❌ Канал не найден.', ephemeral=True); return
-
             content = "@everyone" if PING_EVERYONE else None
             msg = await channel.send(content=content, embed=embed)
-            events[event_id]['message_id'] = msg.id
-            save_events(events)
-            await msg.add_reaction('✅')
-            await msg.add_reaction('❌')
-            await interaction.response.send_message(f'✅ Смежка создана!', ephemeral=True)
-        except Exception as e:
-            await interaction.response.send_message(f'❌ Ошибка: {e}', ephemeral=True)
+            event['message_id'] = msg.id
+            events[event_id] = event
+            try:
+                save_events(events)
+            except OSError:
+                events.pop(event_id, None)
+                try:
+                    await msg.delete()
+                except discord.HTTPException:
+                    logger.exception("Не удалось удалить несохранённое объявление %s.", msg.id)
+                raise
+            try:
+                await msg.add_reaction('✅')
+                await msg.add_reaction('❌')
+            except discord.HTTPException:
+                logger.exception("Не удалось добавить реакции к объявлению %s.", msg.id)
+                result = '⚠️ Смежка создана, но не удалось добавить реакции.'
+            else:
+                result = '✅ Смежка создана!'
+        except Exception:
+            logger.exception("Не удалось создать смежку %s.", interaction.id)
+            result = '❌ Не удалось создать смежку. Подробности в журнале бота.'
+
+        try:
+            await interaction.followup.send(result, ephemeral=True)
+        except discord.HTTPException:
+            logger.warning("Не удалось отправить результат создания смежки %s.", interaction.id)
+
 
 class RescheduleEventModal(ui.Modal, title='Перенос мероприятия'):
     date_input = ui.TextInput(label='Новая дата (ДД.ММ.ГГГГ)', placeholder='25.12.2025')
