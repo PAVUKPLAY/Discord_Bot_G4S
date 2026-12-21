@@ -13,6 +13,25 @@ from music_manager import MusicControls, MusicManager
 
 logger = logging.getLogger(__name__)
 
+
+class VoiceDrops(logging.Filter):
+    """Expose UDP failures without logging every packet or voice payloads."""
+    count = 0
+
+    def filter(self, record):
+        if record.levelno >= logging.WARNING:
+            return True
+        if str(record.msg).startswith("A packet has been dropped"):
+            self.count += 1
+            if self.count == 1 or self.count % 500 == 0:
+                logger.warning("Голос G4S: ошибок отправки UDP за время работы: %d", self.count)
+        return False
+
+
+voice_log = logging.getLogger("discord.voice_client")
+voice_log.addFilter(VoiceDrops())
+voice_log.setLevel(logging.DEBUG)
+
 RADIO_API_BASE = "https://de1.api.radio-browser.info/json"
 
 FFMPEG_OPTIONS = {
@@ -120,8 +139,28 @@ class RadioManager:
 
     async def _watch(self, guild_id, vc, source):
         previous = None
+        next_report = time.monotonic() + 5
+        last_state = None
         while vc.source is source and vc.is_connected():
             blocked = self._blocked(vc)
+            if time.monotonic() >= next_report:
+                connection = vc._connection
+                listeners = sum(not member.bot for member in vc.channel.members)
+                version = getattr(connection, "dave_protocol_version", None)
+                ready = getattr(connection, "can_encrypt", False)
+                state = (listeners, version, ready)
+                if state != last_state:
+                    logger.info("Голос G4S: слушателей %d, DAVE %s, готов %s, RTP seq %s, кадров %d",
+                                *state, vc.sequence, source.frames)
+                    if listeners and ready and vc.is_playing() and not blocked:
+                        try:
+                            await asyncio.wait_for(vc.ws.speak(discord.SpeakingState.voice), 3)
+                        except Exception:
+                            logger.exception("Голос G4S: не удалось подтвердить передачу звука")
+                    if listeners and version and not ready:
+                        logger.warning("Голос G4S: ожидается готовность DAVE")
+                    last_state = state
+                next_report = time.monotonic() + 5
             status = blocked or ("пауза" if vc.is_paused() else
                                  "есть звук PCM" if source.audible else "ожидание звука")
             if status != previous:
