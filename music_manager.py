@@ -1,0 +1,249 @@
+import asyncio
+import json
+import logging
+import re
+import sys
+from collections import defaultdict, deque
+from html.parser import HTMLParser
+from urllib.parse import parse_qs, urlsplit
+
+import aiohttp
+import discord
+from discord import ui
+
+log = logging.getLogger(__name__)
+
+
+class Metadata(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.tags = {}
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "meta":
+            fields = dict(attrs)
+            self.tags[fields.get("property") or fields.get("name")] = fields.get("content") or ""
+
+
+def identify(query):
+    if "://" not in query and not query.startswith("www."):
+        return "Поиск", query
+    url = urlsplit(query if "://" in query else "https://" + query)
+    host = (url.hostname or "").removeprefix("www.")
+    path = url.path.rstrip("/")
+    if host in {"youtube.com", "music.youtube.com", "m.youtube.com", "youtu.be"}:
+        video = parse_qs(url.query).get("v", [""])[0]
+        if host == "youtu.be" or path.startswith(("/shorts/", "/embed/")):
+            video = path.split("/")[-1]
+        if re.fullmatch(r"[\w-]{11}", video):
+            return "YouTube", "https://www.youtube.com/watch?v=" + video
+    if host == "open.spotify.com" and re.fullmatch(r"(/intl-[\w-]+)?/track/[a-zA-Z0-9]{22}", path):
+        return "Spotify", "https://open.spotify.com/track/" + path.split("/")[-1]
+    if host in {"music.yandex.ru", "music.yandex.com", "music.yandex.kz", "music.yandex.by"}:
+        if re.fullmatch(r"(/album/\d+)?/track/\d+", path):
+            return "Яндекс Музыка", f"https://{host}{path}"
+    if host in {"vk.com", "m.vk.com", "vk.ru", "music.vk.com", "music.vk.ru"}:
+        if re.fullmatch(r"/(audio-?\d+_\d+|music/(album/)?track/[\w-]+|track/[\w-]+)", path):
+            return "VK Музыка", f"https://{host}{path}"
+        if re.fullmatch(r"/(video|clip)-?\d+_\d+", path):
+            return "VK Видео", "https://vk.com" + path
+    raise ValueError("Нужна ссылка на один трек или видео. Можно ввести исполнителя и название.")
+
+
+async def public_title(url):
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+        async with session.get(url, allow_redirects=False) as response:
+            if response.status != 200:
+                raise ValueError("Страница недоступна. Введи исполнителя и название.")
+            parser = Metadata()
+            body = bytearray()
+            async for chunk in response.content.iter_chunked(16384):
+                body.extend(chunk)
+                if b"</head>" in body or len(body) >= 1024 * 1024:
+                    break
+            parser.feed(body.decode(response.charset or "utf-8", errors="replace"))
+    title = parser.tags.get("og:title", "").strip()
+    if not title or title.lower() in {"spotify", "яндекс музыка", "вконтакте", "vk музыка", "vk"}:
+        raise ValueError("Сервис скрыл название. Введи исполнителя и название.")
+    if "open.spotify.com" in url:
+        artist = parser.tags.get("og:description", "").split(" · ")[0]
+        if artist and len(artist) < 90:
+            title = f"{artist} {title}"
+    return title[:180]
+
+
+async def resolve(query):
+    service, target = identify(query)
+    if service not in {"YouTube", "VK Видео"}:
+        if service != "Поиск":
+            target = await public_title(target)
+        target = "ytsearch1:" + target
+        service += " → YouTube"
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-X", "utf8", "-m", "yt_dlp", "--ignore-config", "--no-playlist",
+        "--no-warnings", "--socket-timeout", "10", "--retries", "1",
+        "--match-filter", "!is_live", "-f", "bestaudio[protocol=https]/best[protocol=https]",
+        "--simulate", "--print", "%(.{title,url})j", "--", target,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        output, errors = await asyncio.wait_for(process.communicate(), 50)
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    if process.returncode or not output.strip():
+        reason = errors.decode("utf-8", "replace").splitlines()
+        if reason:
+            log.warning("yt-dlp: %s", re.sub(r"https?://\S+", "[URL]", reason[0])[:250])
+        raise ValueError("Запись недоступна. Попробуй другое название или ссылку.")
+    result = json.loads(output.decode("utf-8").splitlines()[0])
+    if not result["url"].startswith("https://"):
+        raise ValueError("Не удалось получить аудиопоток.")
+    return f"{result['title'][:140]} · {service}", result["url"]
+
+
+class MusicManager:
+    def __init__(self, radio):
+        self.radio = radio
+        self.queues = defaultdict(deque)
+        self.tasks = {}
+        self.current = {}
+        self.finished = {}
+
+    def cancel(self, guild):
+        task = self.tasks.pop(guild, None)
+        if task:
+            task.cancel()
+        self.queues.pop(guild, None)
+        self.current.pop(guild, None)
+        self.finished.pop(guild, None)
+
+    def add(self, guild, query):
+        identify(query)
+        if len(self.queues[guild]) >= 30:
+            raise ValueError("В очереди уже 30 треков.")
+        self.queues[guild].append(query)
+        if guild not in self.tasks:
+            retry = self.radio.retry_tasks.pop(guild, None)
+            if retry:
+                retry.cancel()
+            self.tasks[guild] = asyncio.create_task(self.run(guild))
+
+    async def run(self, guild):
+        radio = self.radio
+        loop = asyncio.get_running_loop()
+        try:
+            while self.queues[guild]:
+                query = self.queues[guild].popleft()
+                self.current[guild] = "Ищу запись…"
+                await radio.update_control_panel(guild)
+                try:
+                    title, url = await resolve(query)
+                    vc = radio.voice_clients.get(guild)
+                    if not vc or not vc.is_connected():
+                        break
+                    source = radio._create_source(url, guild)
+                    radio.playback_ids.pop(guild, None)
+                    vc.stop()
+                    done = asyncio.Event()
+                    self.finished[guild] = done
+                    try:
+                        vc.play(source, after=lambda error, event=done: loop.call_soon_threadsafe(event.set))
+                    except Exception:
+                        source.cleanup()
+                        raise
+                    self.current[guild] = title
+                    await radio.update_control_panel(guild)
+                    await done.wait()
+                except Exception as error:
+                    log.warning("Трек пропущен: %s", type(error).__name__)
+                    await radio._notify("⚠️ Трек недоступен. Попробуйте указать исполнителя и название.")
+                finally:
+                    if self.tasks.get(guild) is asyncio.current_task():
+                        self.finished.pop(guild, None)
+        finally:
+            if self.tasks.get(guild) is asyncio.current_task():
+                self.tasks.pop(guild)
+                self.current.pop(guild, None)
+                await self.restore(guild)
+
+    async def restore(self, guild):
+        radio = self.radio
+        vc = radio.voice_clients.get(guild)
+        if vc and not vc.is_connected():
+            await radio._reconnect_voice(guild)
+        if guild in self.tasks or guild not in radio.voice_clients:
+            return
+        if guild in radio.current_urls:
+            url, name = radio.current_urls[guild], radio.current_stations[guild]
+            if not await radio.play_url(guild, url, name):
+                await radio._retry_stream(guild, name, url)
+        else:
+            await radio.auto_start(radio.bot)
+        await radio.update_control_panel(guild)
+
+
+class AddTrack(ui.Modal, title="Добавить музыку"):
+    query = ui.TextInput(label="Название или ссылка на один трек",
+                         placeholder="YouTube, Spotify, Яндекс Музыка, VK", max_length=400)
+
+    def __init__(self, view):
+        super().__init__(timeout=300)
+        self.panel = view
+
+    async def on_submit(self, interaction):
+        if not await self.panel.in_voice(interaction):
+            return
+        query = self.query.value.strip()
+        if not query:
+            return await interaction.response.send_message("Введи название.", ephemeral=True)
+        try:
+            self.panel.radio_manager.music.add(interaction.guild_id, query)
+        except ValueError as error:
+            return await interaction.response.send_message(str(error), ephemeral=True)
+        await interaction.response.send_message("Добавлено в очередь.", ephemeral=True)
+        await self.panel.radio_manager.update_control_panel(interaction.guild_id)
+
+
+class MusicControls(ui.View):
+    @ui.button(label="Добавить трек", emoji="🎵", style=discord.ButtonStyle.success,
+               custom_id="music_add", row=1)
+    async def add_track(self, interaction, button):
+        if await self.in_voice(interaction):
+            await interaction.response.send_modal(AddTrack(self))
+
+    @ui.button(label="Очередь", emoji="📋", custom_id="music_queue", row=1)
+    async def queue(self, interaction, button):
+        music = self.radio_manager.music
+        guild = interaction.guild_id
+        lines = [music.current.get(guild, "Радио")]
+        for i, query in enumerate(music.queues[guild], 1):
+            lines.append(f"{i}. {discord.utils.escape_markdown(query)[:52]}")
+        await interaction.response.send_message("\n".join(lines), ephemeral=True,
+                                                allowed_mentions=discord.AllowedMentions.none())
+
+    @ui.button(label="Пауза / Продолжить", emoji="⏯️", custom_id="music_pause", row=2)
+    async def pause(self, interaction, button):
+        if not await self.in_voice(interaction):
+            return
+        guild = interaction.guild_id
+        vc = self.radio_manager.voice_clients[guild]
+        if guild not in self.radio_manager.music.finished:
+            return await interaction.response.send_message("Сейчас нет активного трека.", ephemeral=True)
+        if vc.is_paused():
+            vc.resume()
+        else:
+            vc.pause()
+        await interaction.response.defer()
+        await self.radio_manager.update_control_panel(guild)
+
+    @ui.button(label="Пропустить", emoji="⏭️", custom_id="music_skip", row=2)
+    async def skip(self, interaction, button):
+        if not await self.in_voice(interaction):
+            return
+        guild = interaction.guild_id
+        if guild not in self.radio_manager.music.finished:
+            return await interaction.response.send_message("Сейчас нет активного трека.", ephemeral=True)
+        self.radio_manager.voice_clients[guild].stop()
+        await interaction.response.defer()

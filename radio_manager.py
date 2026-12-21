@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 from config import RADIO_VOICE_CHANNEL_ID, RADIO_TEXT_CHANNEL_ID, RADIO_DEFAULT_STATION, RADIO_DEFAULT_VOLUME
 from utils import has_moderator_role
 from toggle_manager import get_status
+from music_manager import MusicControls, MusicManager
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,7 @@ class RadioManager:
         self.retry_count = {}
         self.retry_tasks = {}
         self.volumes = {}
+        self.music = MusicManager(self)
 
     def _get_volume(self, guild_id: int) -> float:
         return self.volumes.get(guild_id, RADIO_DEFAULT_VOLUME)
@@ -125,6 +127,7 @@ class RadioManager:
             return None
 
     async def disconnect_voice(self, guild_id: int) -> str:
+        self.music.cancel(guild_id)
         vc = self.voice_clients.get(guild_id)
         self.playback_ids.pop(guild_id, None)
         self.fallback_guilds.discard(guild_id)
@@ -173,6 +176,8 @@ class RadioManager:
         logger.info(f"Запуск резервной станции: {FALLBACK_STATION}")
         stations = [station for station in await self.search_stations(FALLBACK_STATION)
                     if station["url"] != failed_url]
+        if guild_id in self.music.tasks:
+            return False
         if stations:
             name = stations[0]["name"]
             url = stations[0]["url"]
@@ -194,6 +199,7 @@ class RadioManager:
         return False
 
     async def _retry_stream(self, guild_id: int, name: str, url: str):
+        if guild_id in self.music.tasks: return
         if guild_id in self.retry_tasks and not self.retry_tasks[guild_id].done(): return
         task = asyncio.create_task(self._retry_loop(guild_id, name, url))
         self.retry_tasks[guild_id] = task
@@ -247,10 +253,13 @@ class RadioManager:
         retry_task = self.retry_tasks.pop(guild_id, None)
         if retry_task and not retry_task.done():
             retry_task.cancel()
+        if guild_id in self.music.tasks:
+            self.current_stations[guild_id] = name
+            self.current_urls[guild_id] = url
+            return True
         if vc.is_playing() or vc.is_paused():
             self.playback_ids.pop(guild_id, None)
             vc.stop()
-            await asyncio.sleep(0.2)
         try:
             self._start_playback(vc, guild_id, name, url)
             self.current_stations[guild_id] = name
@@ -294,7 +303,7 @@ class RadioManager:
         if not vc: return
         guild_id = channel.guild.id
 
-        if vc.is_playing() and self.current_urls.get(guild_id):
+        if guild_id in self.music.tasks or (vc.is_playing() and self.current_urls.get(guild_id)):
             if RADIO_TEXT_CHANNEL_ID:
                 await self.ensure_control_panel(bot, RADIO_TEXT_CHANNEL_ID)
             return
@@ -325,6 +334,15 @@ class RadioManager:
             description=f"**Станция:** {current}\n**Статус:** {status}\n**Громкость:** 🔊 {volume_pct}%",
             color=discord.Color.purple()
         )
+        if guild_id in self.music.tasks:
+            embed.title = "🎵 Музыка G4S"
+            title = self.music.current.get(guild_id, "Ищу запись…")
+            embed.description = discord.utils.escape_markdown(title)
+            if guild_id in self.music.finished:
+                embed.description += f"\n{status}"
+            embed.add_field(name="В очереди", value=str(len(self.music.queues[guild_id])))
+            embed.add_field(name="Громкость", value=f"{volume_pct}%")
+            embed.add_field(name="После очереди", value=current[:1000], inline=False)
         embed.set_footer(text="Смена станции — голосование | Code by PAVUK")
         return embed
 
@@ -465,7 +483,7 @@ class ChangeStationModal(ui.Modal, title="Смена радиостанции"):
                 await interaction.followup.send(f"❌ URL не похож на поток.", ephemeral=True)
                 return
             ok = await self.radio_manager.play_url(interaction.guild_id, query, query, notify_channel_id=RADIO_TEXT_CHANNEL_ID)
-            if ok: await interaction.followup.send(f"📻 Воспроизводится прямой поток.", ephemeral=True)
+            if ok: await interaction.followup.send("📻 Выбран прямой поток.", ephemeral=True)
             else: await interaction.followup.send("❌ Не удалось запустить поток.", ephemeral=True)
             await self.radio_manager.update_control_panel(interaction.guild_id)
             return
@@ -477,7 +495,7 @@ class ChangeStationModal(ui.Modal, title="Смена радиостанции"):
 
         if len(stations) == 1:
             ok = await self.radio_manager.play_url(interaction.guild_id, stations[0]["url"], stations[0]["name"], notify_channel_id=RADIO_TEXT_CHANNEL_ID)
-            if ok: await interaction.followup.send(f"📻 Воспроизводится: **{stations[0]['name']}**", ephemeral=True)
+            if ok: await interaction.followup.send(f"📻 Выбрана станция **{stations[0]['name']}**", ephemeral=True)
             else: await interaction.followup.send("❌ Не удалось запустить поток.", ephemeral=True)
             await self.radio_manager.update_control_panel(interaction.guild_id)
         else:
@@ -498,7 +516,7 @@ class StationSelect(ui.Select):
         station = self.stations[idx]
         ok = await self.radio_manager.play_url(interaction.guild_id, station["url"], station["name"], notify_channel_id=RADIO_TEXT_CHANNEL_ID)
         if ok:
-            await interaction.followup.send(f"📻 Воспроизводится: **{station['name']}**", ephemeral=True)
+            await interaction.followup.send(f"📻 Выбрана станция **{station['name']}**", ephemeral=True)
             await self.radio_manager.update_control_panel(interaction.guild_id)
             self.disabled = True
             try:
@@ -531,7 +549,10 @@ class VolumeModal(ui.Modal, title="Громкость радио"):
         await interaction.followup.send(result, ephemeral=True)
         await self.radio_manager.update_control_panel(interaction.guild_id)
 
-class RadioControlView(ui.View):
+class RadioControlView(MusicControls):
+    async def in_voice(self, interaction):
+        return await _ensure_user_in_bot_voice(interaction, self.radio_manager)
+
     def __init__(self, radio_manager: RadioManager):
         super().__init__(timeout=None)
         self.radio_manager = radio_manager

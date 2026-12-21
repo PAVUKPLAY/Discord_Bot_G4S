@@ -1,9 +1,11 @@
 FROM python:3.11-slim
+COPY --from=denoland/deno:bin-2.6.10 /deno /usr/local/bin/deno
 
 WORKDIR /app
 
 # Устанавливаем системный ffmpeg и libgomp1 (для faster-whisper)
 RUN apt-get update && apt-get install -y \
+    ca-certificates \
     ffmpeg \
     libgomp1 \
     && rm -rf /var/lib/apt/lists/*

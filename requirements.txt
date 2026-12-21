@@ -6,3 +6,4 @@ davey
 ffmpeg-python
 pydub
 faster-whisper
+yt-dlp[default]>=2026.3.17
