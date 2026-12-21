@@ -3,6 +3,7 @@ import aiohttp
 import asyncio
 import logging
 import time
+import audioop
 from discord import FFmpegPCMAudio, PCMVolumeTransformer, ui
 from urllib.parse import urlparse
 from config import RADIO_VOICE_CHANNEL_ID, RADIO_TEXT_CHANNEL_ID, RADIO_DEFAULT_STATION, RADIO_DEFAULT_VOLUME
@@ -15,7 +16,7 @@ logger = logging.getLogger(__name__)
 RADIO_API_BASE = "https://de1.api.radio-browser.info/json"
 
 FFMPEG_OPTIONS = {
-    "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -rw_timeout 30000000",
+    "before_options": "-nostdin -loglevel warning -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 3 -rw_timeout 10000000",
     "options": "-vn"
 }
 
@@ -26,6 +27,30 @@ MAX_RETRIES = 3
 RETRY_DELAY = 10
 
 FALLBACK_STATION = "Radio Record"
+RECORD_STREAM = "https://radiorecord.hostingradio.ru/rr_main96.aacp"
+
+
+class CheckedAudio(PCMVolumeTransformer):
+    def __init__(self, source, volume):
+        super().__init__(source, volume)
+        self.last_sound = time.monotonic()
+        self.audible = False
+        self.frames = 0
+
+    def read(self):
+        pcm = super().read()
+        if not pcm:
+            error = getattr(self.original, "_current_error", None)
+            if error:
+                raise error
+            if not self.frames:
+                raise RuntimeError("FFmpeg не вернул ни одного аудиокадра")
+            return b""
+        self.frames += 1
+        if audioop.max(pcm, 2) > 8:
+            self.last_sound = time.monotonic()
+            self.audible = True
+        return pcm
 
 def _classify_url(url: str):
     try: parsed = urlparse(url)
@@ -66,13 +91,60 @@ class RadioManager:
         self.retry_tasks = {}
         self.volumes = {}
         self.music = MusicManager(self)
+        self.monitors = {}
 
     def _get_volume(self, guild_id: int) -> float:
         return self.volumes.get(guild_id, RADIO_DEFAULT_VOLUME)
 
     def _create_source(self, url: str, guild_id: int) -> PCMVolumeTransformer:
         raw = FFmpegPCMAudio(url, **FFMPEG_OPTIONS)
-        return PCMVolumeTransformer(raw, volume=self._get_volume(guild_id))
+        return CheckedAudio(raw, volume=self._get_volume(guild_id))
+
+    def monitor(self, guild_id, vc, source):
+        previous = self.monitors.pop(guild_id, None)
+        if previous:
+            previous.cancel()
+        self.monitors[guild_id] = asyncio.create_task(self._watch(guild_id, vc, source))
+
+    def _blocked(self, vc):
+        member = vc.channel.guild.me
+        state = member.voice
+        if state and (state.mute or state.self_mute):
+            return "Микрофон бота отключён в Discord"
+        if state and state.suppress and isinstance(vc.channel, discord.StageChannel):
+            return "Бот в аудитории сцены. Пригласите его выступить"
+        if not vc.channel.permissions_for(member).speak:
+            return "У бота нет права «Говорить»"
+        if vc.source and vc.source.volume == 0:
+            return "Громкость 0%. Нажмите «Громкость»"
+
+    async def _watch(self, guild_id, vc, source):
+        previous = None
+        while vc.source is source and vc.is_connected():
+            blocked = self._blocked(vc)
+            status = blocked or ("пауза" if vc.is_paused() else
+                                 "есть звук PCM" if source.audible else "ожидание звука")
+            if status != previous:
+                logger.info("Аудио G4S: %s, кадров %d, громкость %.0f%%",
+                            status, source.frames, source.volume * 100)
+                previous = status
+                try:
+                    await asyncio.wait_for(self.update_control_panel(guild_id), timeout=5)
+                except asyncio.TimeoutError:
+                    logger.warning("Панель радио не ответила за 5 секунд")
+            if vc.source is not source:
+                return
+            if vc.is_paused() or source.volume == 0:
+                source.last_sound = time.monotonic()
+            elif time.monotonic() - source.last_sound > 20:
+                logger.warning("Нет звука 20 секунд, кадров %d. Останавливаю зависший источник.", source.frames)
+                vc.stop()
+                # Прерываем заблокированный read, чтобы сработал after.
+                process = getattr(source.original, "_process", None)
+                if process and process.poll() is None:
+                    process.kill()
+                return
+            await asyncio.sleep(1)
 
     async def search_stations(self, query: str) -> list:
         url = f"{RADIO_API_BASE}/stations/search"
@@ -101,6 +173,8 @@ class RadioManager:
 
     async def resolve_station(self, query: str):
         query = query.strip()
+        if query.casefold() == FALLBACK_STATION.casefold():
+            return FALLBACK_STATION, RECORD_STREAM
         if query.startswith(("http://", "https://")):
             return (query, query)
         st = await self.search_stations(query)
@@ -119,7 +193,7 @@ class RadioManager:
                     return None
             return vc
         try:
-            vc = await channel.connect(timeout=25, reconnect=True)
+            vc = await channel.connect(timeout=25, reconnect=True, self_deaf=True, self_mute=False)
             self.voice_clients[guild_id] = vc
             return vc
         except Exception:
@@ -158,6 +232,7 @@ class RadioManager:
             vc.play(source, after=lambda error: self.bot.loop.call_soon_threadsafe(
                 self._after_play, error, guild_id, name, url, playback_id, started_at
             ))
+            self.monitor(guild_id, vc, source)
         except Exception:
             self.playback_ids.pop(guild_id, None)
             source.cleanup()
@@ -167,6 +242,7 @@ class RadioManager:
         if self.playback_ids.get(guild_id) is not playback_id:
             return
         self.playback_ids.pop(guild_id, None)
+        asyncio.create_task(self.update_control_panel(guild_id))
         if time.monotonic() - started_at >= 60:
             self.retry_count[guild_id] = 0
         logger.warning("Поток радио «%s» завершился (%s). Пробую восстановить.", name, error or "конец потока")
@@ -325,7 +401,12 @@ class RadioManager:
     def _build_embed(self, guild_id: int) -> discord.Embed:
         current = self.current_stations.get(guild_id, "Ничего не играет")
         vc = self.voice_clients.get(guild_id)
-        if vc and vc.is_playing(): status = "🟢 Играет"
+        if vc and vc.is_playing():
+            status = self._blocked(vc)
+            if not status:
+                source = vc.source
+                audible = getattr(source, "audible", False) and time.monotonic() - source.last_sound < 5
+                status = "🟢 Играет" if audible else "⏳ Ожидание звука"
         elif vc and vc.is_paused(): status = "⏸️ Пауза"
         else: status = "⏹️ Остановлено"
         volume_pct = int(self._get_volume(guild_id) * 100)
@@ -372,7 +453,8 @@ class RadioManager:
         msg = self.control_messages.get(guild_id)
         if not msg: return
         try: await msg.edit(embed=self._build_embed(guild_id), view=self.control_views.get(guild_id))
-        except: pass
+        except discord.HTTPException:
+            logger.exception("Ошибка обновления панели радио")
 
 class OpenChangeModalView(ui.View):
     def __init__(self, radio_manager: RadioManager):

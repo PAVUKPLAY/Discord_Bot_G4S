@@ -39,12 +39,12 @@ class CleanEmojiFormatter(logging.Formatter):
             message += "\n" + self.formatException(record.exc_info)
         return f"[{timestamp}] {message}"
 
-# Глушим системные логи
-for name in ['discord', 'discord.player', 'discord.voice_state', 'discord.gateway', 'discord.client', 'discord.http', 'discord.ui.view', 'httpx', 'faster_whisper', 'edge_tts']:
+# Ошибки голосового клиента и кнопок должны попадать в общий журнал.
+for name in ['discord', 'httpx', 'faster_whisper', 'edge_tts']:
     lg = logging.getLogger(name)
     lg.handlers = []
-    lg.propagate = False
-    lg.setLevel(logging.CRITICAL)
+    lg.propagate = True
+    lg.setLevel(logging.WARNING)
 
 handler = logging.StreamHandler()
 handler.setFormatter(CleanEmojiFormatter(datefmt='%d.%m.%Y %H:%M'))
@@ -211,4 +211,4 @@ async def on_message(message):
     await on_ai_message(message, bot)
 
 if __name__ == "__main__":
-    bot.run(DISCORD_TOKEN)
+    bot.run(DISCORD_TOKEN, log_handler=None)

@@ -146,18 +146,24 @@ class MusicManager:
                     source = radio._create_source(url, guild)
                     radio.playback_ids.pop(guild, None)
                     vc.stop()
-                    done = asyncio.Event()
+                    done = loop.create_future()
                     self.finished[guild] = done
+                    def complete(error, future=done):
+                        if not future.done():
+                            future.set_result(error)
                     try:
-                        vc.play(source, after=lambda error, event=done: loop.call_soon_threadsafe(event.set))
+                        vc.play(source, after=lambda error, callback=complete: loop.call_soon_threadsafe(callback, error))
+                        radio.monitor(guild, vc, source)
                     except Exception:
                         source.cleanup()
                         raise
                     self.current[guild] = title
                     await radio.update_control_panel(guild)
-                    await done.wait()
+                    error = await done
+                    if error:
+                        raise error
                 except Exception as error:
-                    log.warning("Трек пропущен: %s", type(error).__name__)
+                    log.warning("Трек пропущен: %s", type(error).__name__, exc_info=True)
                     await radio._notify("⚠️ Трек недоступен. Попробуйте указать исполнителя и название.")
                 finally:
                     if self.tasks.get(guild) is asyncio.current_task():
