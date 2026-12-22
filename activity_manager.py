@@ -85,6 +85,84 @@ def render_profile(name, avatar, values):
     return output
 
 
+def render_leaders(entries, daily, viewer_id):
+    width = 960
+    height = 254 + 76 * max(len(entries), 2)
+    card = Image.new("RGB", (width, height), "#101012")
+    draw = ImageDraw.Draw(card)
+    path = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
+    def font(size):
+        return ImageFont.truetype(str(path) if path.exists() else "arialbd.ttf", size)
+
+    white, muted, red = "#f4f1eb", "#bbb8b4", "#ef2338"
+    medals = ("#ffce69", "#dce4ef", "#df9464")
+    accent = red if daily else medals[0]
+    for x in range(-height, width, 6):
+        draw.line((x, height, x + height, 0), fill="#1b1b1d", width=2)
+    draw.rounded_rectangle((2, 2, width-3, height-3), 24, outline="#99948f", width=4)
+    draw.rounded_rectangle((11, 11, width-12, height-12), 17, outline="#b01624", width=2)
+    with Image.open(Path(__file__).with_name("panels.jpg")) as sheet:
+        badge = sheet.crop((0, 360, 540, 540)).resize((375, 125), Image.Resampling.LANCZOS)
+        card.paste(badge, (35, 29))
+    draw.text((441, 50), "G4S   //   АКТИВНОСТЬ", font=font(21), fill=accent, anchor="lm")
+    draw.text((439, 94), "Лидеры за сегодня" if daily else "Лидеры за всё время",
+              font=font(38), fill=white, anchor="lm")
+    draw.text((441, 137), "С начала суток по UTC" if daily else "За весь период учёта",
+              font=font(20), fill=muted, anchor="lm")
+    draw.line((36, 174, 924, 174), fill=red, width=2)
+    for x, label, anchor in [(64, "№", "mm"), (181, "УЧАСТНИК", "lm"),
+                             (706, "В ГОЛОСЕ", "rm"), (912, "СООБЩЕНИЯ", "rm")]:
+        draw.text((x, 201), label, font=font(20), fill=muted, anchor=anchor)
+
+    mask = Image.new("L", (52, 52))
+    ImageDraw.Draw(mask).ellipse((0, 0, 51, 51), fill=255)
+    face = font(26)
+    for index, (row, name, avatar) in enumerate(entries):
+        y = 264 + index * 76
+        mine = row["user_id"] == viewer_id
+        color = medals[index] if index < 3 else muted
+        draw.rounded_rectangle((31, y-35, 929, y+34), 10,
+                               fill="#37171e" if mine else "#222225" if index % 2 == 0 else "#19191c",
+                               outline=red if mine else None, width=2)
+        draw.text((64, y), str(index+1), font=font(29), fill=color, anchor="mm")
+        draw.ellipse((100, y-29, 158, y+29), fill="#343437", outline=color, width=2)
+        if avatar:
+            try:
+                with Image.open(io.BytesIO(avatar)) as image:
+                    photo = ImageOps.fit(image.convert("RGB"), mask.size)
+                card.paste(photo, (103, y-26), mask)
+            except OSError:
+                avatar = None
+        if not avatar:
+            draw.text((129, y), name[:1].upper(), font=face, fill=color, anchor="mm")
+        if face.getlength(name) > 284:
+            while face.getlength(name + "…") > 284:
+                name = name[:-1]
+            name += "…"
+        draw.text((181, y), name, font=face, fill=white, anchor="lm")
+        for x, value in [(706, fmt_time(row["voice"])), (912, f"{row['msgs']:,}".replace(",", " "))]:
+            size = min(26, int(186 * 26 / max(1, face.getlength(value))))
+            draw.text((x, y), value, font=font(size), fill=white, anchor="rm")
+    if not entries:
+        draw.text((480, 292), "Сегодня пока нет активности" if daily else "Пока нет данных",
+                  font=face, fill=white, anchor="mm")
+    output = io.BytesIO()
+    card.save(output, "PNG")
+    output.seek(0)
+    return output
+
+
+async def leader_entry(guild, row):
+    member = guild.get_member(row["user_id"])
+    if not member:
+        return row, f"Игрок {row['user_id']}", None
+    try:
+        avatar = await asyncio.wait_for(member.display_avatar.with_size(128).with_format("png").read(), 4)
+    except (discord.HTTPException, OSError, asyncio.TimeoutError):
+        avatar = None
+    return row, member.display_name, avatar
+
+
 class ActivityStore:
     def __init__(self, path: Path = DB_PATH):
         self.path = path
@@ -243,41 +321,29 @@ class ActivityView(ui.View):
 
     @ui.button(label="🕒 Топ за сегодня", style=discord.ButtonStyle.secondary, custom_id="act_daily")
     async def daily_leaders(self, interaction: discord.Interaction, button: ui.Button):
-        rows = await interaction.client.loop.run_in_executor(None, self.cog.store.get_leaderboard, True, 10)
-        
-        embed = discord.Embed(title="🔥 Самые активные сегодня (UTC)", color=discord.Color.orange())
-        
-        if not rows:
-            embed.description = "Сегодня активности ещё не было."
-        else:
-            lines = []
-            for i, row in enumerate(rows, 1):
-                member = interaction.guild.get_member(row["user_id"])
-                name = member.display_name if member else f"Игрок {row['user_id']}"
-                lines.append(f"**{i}.** {discord.utils.escape_markdown(name)} | 🎙️ {fmt_time(row['voice'])} | 💬 {row['msgs']}")
-            embed.description = "\n".join(lines)
-            
-        embed.set_footer(text="Code by PAVUK")
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await self.show_leaders(interaction, daily=True)
 
     @ui.button(label="🎖️ Топ за всё время", style=discord.ButtonStyle.secondary, custom_id="act_total")
     async def total_leaders(self, interaction: discord.Interaction, button: ui.Button):
-        rows = await interaction.client.loop.run_in_executor(None, self.cog.store.get_leaderboard, False, 10)
-        
-        embed = discord.Embed(title="🎖️ Лучшие бойцы (За всё время)", color=discord.Color.brand_green())
-        
-        if not rows:
-            embed.description = "База активности пока пуста."
-        else:
-            lines = []
-            for i, row in enumerate(rows, 1):
-                member = interaction.guild.get_member(row["user_id"])
-                name = member.display_name if member else f"Игрок {row['user_id']}"
-                lines.append(f"**{i}.** {discord.utils.escape_markdown(name)} | 🎙️ {fmt_time(row['voice'])} | 💬 {row['msgs']}")
-            embed.description = "\n".join(lines)
-            
-        embed.set_footer(text="Code by PAVUK")
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await self.show_leaders(interaction, daily=False)
+
+    async def show_leaders(self, interaction, daily):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        rows = await asyncio.to_thread(self.cog.store.get_leaderboard, daily, 10)
+        entries = await asyncio.gather(*(leader_entry(interaction.guild, row) for row in rows))
+        summary = "Лидеры за сегодня (UTC)" if daily else "Лидеры за всё время"
+        for rank, (row, name, _) in enumerate(entries, 1):
+            summary += f"\n{rank}. {name} · {fmt_time(row['voice'])} · сообщений {row['msgs']}"
+        if not entries:
+            summary += " · Нет данных"
+        try:
+            image = await asyncio.to_thread(render_leaders, entries, daily, interaction.user.id)
+            period = "daily" if daily else "total"
+            file = discord.File(image, filename=f"g4s-{period}.png", description=summary[:1024])
+            await interaction.followup.send(file=file, ephemeral=True)
+        except (OSError, ValueError, discord.HTTPException):
+            logger.exception("Не удалось отправить рейтинг активности")
+            await interaction.followup.send(summary, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 async def setup(bot: commands.Bot):
