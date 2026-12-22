@@ -515,7 +515,7 @@ class RadioManager:
             if not status:
                 source = vc.source
                 audible = getattr(source, "audible", False) and time.monotonic() - source.last_sound < 5
-                status = "🟢 Играет" if audible else "⏳ Ожидание звука"
+                status = "▶ Играет" if audible else "⏳ Ожидание звука"
         elif vc and vc.is_paused(): status = "⏸️ Пауза"
         else: status = "⏹️ Остановлено"
         music = guild_id in self.music.finished
@@ -525,7 +525,7 @@ class RadioManager:
         name, _, provider = title.rpartition(" · ") if music else (station, "", "")
         listeners = sum(not m.bot for m in vc.channel.members) if vc and vc.is_connected() else 0
         embed = discord.Embed(title=discord.utils.escape_markdown(name or title)[:250],
-                              color=0x9E63FF if music else 0x36DADD)
+                              color=0xDC1425 if vc and vc.is_playing() else 0x999693)
         embed.set_author(name="G4S   /   " + (provider or "РАДИО"))
         embed.description = status
         if searching:
@@ -822,7 +822,7 @@ class RadioControlView(MusicControls):
         super().__init__(timeout=None)
         self.radio_manager = radio_manager
 
-    @ui.button(label="Станция", emoji="📻", style=discord.ButtonStyle.primary, custom_id="radio_change", row=0)
+    @ui.button(label="Станция", emoji="📻", style=discord.ButtonStyle.secondary, custom_id="radio_change", row=0)
     async def change_station(self, interaction: discord.Interaction, button: ui.Button):
         if not await _ensure_user_in_bot_voice(interaction, self.radio_manager): return
         vc = self.radio_manager.voice_clients.get(interaction.guild_id)

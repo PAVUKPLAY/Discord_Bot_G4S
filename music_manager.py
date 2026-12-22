@@ -265,7 +265,7 @@ class AddTrack(ui.Modal, title="Добавить музыку"):
 
 
 class MusicControls(ui.View):
-    @ui.button(label="Добавить трек", emoji="🎵", style=discord.ButtonStyle.success,
+    @ui.button(label="Добавить трек", emoji="➕", style=discord.ButtonStyle.danger,
                custom_id="music_add", row=0)
     async def add_track(self, interaction, button):
         if await self.in_voice(interaction):
