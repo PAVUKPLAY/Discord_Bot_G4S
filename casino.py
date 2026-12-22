@@ -6,6 +6,7 @@ import time
 import logging
 from pathlib import Path
 import discord
+from panel_art import publish
 from discord import ui, app_commands
 from discord.ext import commands
 from utils import has_moderator_role
@@ -410,12 +411,12 @@ class CasinoView(ui.View):
         if CASINO_CHANNEL_ID and interaction.channel_id != CASINO_CHANNEL_ID:
             await interaction.response.send_message(f"❌ Казино работает только в канале <#{CASINO_CHANNEL_ID}>.", ephemeral=True); return False
         return True
-    @ui.button(label="🪙 Баланс", style=discord.ButtonStyle.secondary, custom_id="casino_balance")
+    @ui.button(label="🪙 Баланс", style=discord.ButtonStyle.secondary, custom_id="casino_balance", row=1)
     async def balance(self, interaction: discord.Interaction, button: ui.Button):
         balance = await self.cog.store.balance(interaction.user.id)
         embed = discord.Embed(title="🪙 Ваш баланс", description=f"**{fmt(balance)}** монет", color=discord.Color.gold())
         embed.set_footer(text="Code by PAVUK"); await interaction.response.send_message(embed=embed, ephemeral=True)
-    @ui.button(label="🎁 Ежедневный", style=discord.ButtonStyle.success, custom_id="casino_daily")
+    @ui.button(label="🎁 Ежедневный", style=discord.ButtonStyle.secondary, custom_id="casino_daily", row=1)
     async def daily(self, interaction: discord.Interaction, button: ui.Button):
         ok, balance, reward = await self.cog.store.daily(interaction.user.id)
         if ok:
@@ -423,16 +424,16 @@ class CasinoView(ui.View):
         else:
             msg = f"⏳ Ежедневный бонус уже получен. Баланс: **{fmt(balance)}**."
         await interaction.response.send_message(msg, ephemeral=True)
-    @ui.button(label="🎟️ Промокод", style=discord.ButtonStyle.success, custom_id="casino_promo")
+    @ui.button(label="🎟️ Промокод", style=discord.ButtonStyle.secondary, custom_id="casino_promo", row=1)
     async def promo(self, interaction: discord.Interaction, button: ui.Button):
         await interaction.response.send_modal(PromoModal(self.cog))
-    @ui.button(label="🛒 Магазин", style=discord.ButtonStyle.primary, custom_id="casino_shop")
+    @ui.button(label="🛒 Магазин", style=discord.ButtonStyle.secondary, custom_id="casino_shop", row=2)
     async def shop(self, interaction: discord.Interaction, button: ui.Button):
         balance = await self.cog.store.balance(interaction.user.id)
         embed = discord.Embed(title="🛒 Магазин казино", description=f"Ваш баланс: **{fmt(balance)}** монет.\nВыберите товар в меню ниже:", color=discord.Color.gold())
         embed.set_footer(text="Code by PAVUK")
         await interaction.response.send_message(embed=embed, view=ShopView(self.cog), ephemeral=True)
-    @ui.button(label="🏆 Лидеры", style=discord.ButtonStyle.secondary, custom_id="casino_leaders")
+    @ui.button(label="🏆 Лидеры", style=discord.ButtonStyle.secondary, custom_id="casino_leaders", row=2)
     async def leaders(self, interaction: discord.Interaction, button: ui.Button):
         rows = await self.cog.store.leaderboard(10)
         if not rows: await interaction.response.send_message("Пока нет игроков.", ephemeral=True); return
@@ -443,18 +444,18 @@ class CasinoView(ui.View):
             lines.append(f"**{i}.** {discord.utils.escape_markdown(name)} — **{fmt(int(r['balance']))}**")
         embed = discord.Embed(title="🏆 Лидеры казино", description="\n".join(lines), color=discord.Color.gold())
         embed.set_footer(text="Code by PAVUK"); await interaction.response.send_message(embed=embed, ephemeral=True)
-    @ui.button(label="📜 История", style=discord.ButtonStyle.secondary, custom_id="casino_history")
+    @ui.button(label="📜 История", style=discord.ButtonStyle.secondary, custom_id="casino_history", row=2)
     async def history(self, interaction: discord.Interaction, button: ui.Button):
         rows = await self.cog.store.history(interaction.user.id)
         if not rows: await interaction.response.send_message("История пуста.", ephemeral=True); return
         lines = [f"`{r['created_at']}` · **{r['game']}** · ставка {fmt(int(r['bet']))} · {'+' if int(r['delta'])>0 else ''}{fmt(int(r['delta']))} · баланс {fmt(int(r['balance_after']))}" for r in rows]
         embed = discord.Embed(title="📜 История казино", description="\n".join(lines), color=discord.Color.blurple())
         embed.set_footer(text="Code by PAVUK"); await interaction.response.send_message(embed=embed, ephemeral=True)
-    @ui.button(label="🎰 Слоты", style=discord.ButtonStyle.primary, custom_id="casino_slots")
+    @ui.button(label="🎰 Слоты", style=discord.ButtonStyle.danger, custom_id="casino_slots", row=0)
     async def slots(self, interaction: discord.Interaction, button: ui.Button): await interaction.response.send_modal(SlotsModal())
-    @ui.button(label="🪙 Монетка", style=discord.ButtonStyle.primary, custom_id="casino_coin")
+    @ui.button(label="🪙 Монетка", style=discord.ButtonStyle.danger, custom_id="casino_coin", row=0)
     async def coin(self, interaction: discord.Interaction, button: ui.Button): await interaction.response.send_modal(CoinModal())
-    @ui.button(label="🎡 Рулетка", style=discord.ButtonStyle.primary, custom_id="casino_roulette")
+    @ui.button(label="🎡 Рулетка", style=discord.ButtonStyle.danger, custom_id="casino_roulette", row=0)
     async def roulette(self, interaction: discord.Interaction, button: ui.Button): await interaction.response.send_modal(RouletteModal())
 
 
@@ -492,12 +493,15 @@ async def setup_casino_panel(bot: commands.Bot):
     if not channel:
         try: channel = await bot.fetch_channel(CASINO_CHANNEL_ID)
         except: return
-    embed = discord.Embed(title="🎰 Добро пожаловать в казино G4S!", description=f"Нажмите на кнопки ниже, чтобы играть.\n\n**Мин. ставка:** {MIN_BET}\n**Макс. ставка:** {fmt(MAX_BET)}\n\n💡 *При первом входе 1000 монет.*\n🔒 *Результаты видны только вам.*", color=discord.Color.gold())
-    embed.set_footer(text="Code by PAVUK"); view = CasinoView(cog)
+    embed = discord.Embed(title="Казино G4S", description="Выберите игру. Результаты видны только вам.")
+    embed.add_field(name="Ставка", value=f"{fmt(MIN_BET)} — {fmt(MAX_BET)}")
+    embed.add_field(name="Стартовый баланс", value="1 000 монет")
+    view = CasinoView(cog)
     async for msg in channel.history(limit=20):
         if msg.author == bot.user and msg.embeds and msg.components:
             for row in msg.components:
                 for comp in row.children:
                     if hasattr(comp, 'custom_id') and comp.custom_id == "casino_balance":
-                        await msg.edit(embed=embed, view=view); return
-    await channel.send(embed=embed, view=view)
+                        await publish(channel, "casino", embed, view, msg)
+                        return
+    await publish(channel, "casino", embed, view)

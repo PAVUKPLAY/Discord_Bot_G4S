@@ -1,6 +1,7 @@
 from contextlib import closing
 
 import discord
+from panel_art import publish
 from discord import ui
 from discord.ext import commands, tasks
 import sqlite3
@@ -153,7 +154,7 @@ class ActivityView(ui.View):
         super().__init__(timeout=None)
         self.cog = cog
 
-    @ui.button(label="👤 Мой профиль", style=discord.ButtonStyle.primary, custom_id="act_profile")
+    @ui.button(label="👤 Мой профиль", style=discord.ButtonStyle.danger, custom_id="act_profile")
     async def my_profile(self, interaction: discord.Interaction, button: ui.Button):
         # 1. Получаем активность
         stats = await interaction.client.loop.run_in_executor(None, self.cog.store.get_user_stats, interaction.user.id)
@@ -208,7 +209,7 @@ class ActivityView(ui.View):
         embed.set_footer(text="Code by PAVUK")
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    @ui.button(label="🎖️ Топ за всё время", style=discord.ButtonStyle.success, custom_id="act_total")
+    @ui.button(label="🎖️ Топ за всё время", style=discord.ButtonStyle.secondary, custom_id="act_total")
     async def total_leaders(self, interaction: discord.Interaction, button: ui.Button):
         rows = await interaction.client.loop.run_in_executor(None, self.cog.store.get_leaderboard, False, 10)
         
@@ -241,16 +242,9 @@ async def setup_activity_panel(bot: commands.Bot):
         except Exception: return
 
     embed = discord.Embed(
-        title="📈 Активность отряда G4S",
-        description=(
-            "Здесь отслеживается жизнь отряда.\n"
-            "Смотрите свой личный профиль и следите за топами бойцов.\n"
-            "Учитывается время в голосовых каналах и количество сообщений."
-        ),
-        color=discord.Color.brand_green()
+        title="Активность отряда",
+        description="В профиле — время в голосовых каналах и число сообщений. Сравните результаты за сегодня или за всё время.",
     )
-    embed.set_footer(text="Code by PAVUK")
-    
     view = ActivityView(cog)
 
     # Ищем старую панель, чтобы обновить её без дублей
@@ -259,7 +253,7 @@ async def setup_activity_panel(bot: commands.Bot):
             for row in msg.components:
                 for comp in row.children:
                     if hasattr(comp, 'custom_id') and comp.custom_id == "act_profile":
-                        await msg.edit(embed=embed, view=view)
+                        await publish(channel, "activity", embed, view, msg)
                         return
 
-    await channel.send(embed=embed, view=view)
+    await publish(channel, "activity", embed, view)

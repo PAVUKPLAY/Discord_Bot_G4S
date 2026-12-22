@@ -1,4 +1,5 @@
 import discord
+from panel_art import publish
 from discord import ui
 import re
 from datetime import datetime
@@ -253,7 +254,7 @@ class CreateEventView(ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @ui.button(label='➕ Создать', style=discord.ButtonStyle.primary, custom_id='create_event_button')
+    @ui.button(label='➕ Создать', style=discord.ButtonStyle.secondary, custom_id='create_event_button')
     async def create_button(self, interaction: discord.Interaction, button: ui.Button):
         if not has_moderator_role(interaction.user):
             await interaction.response.send_message("❌ Нет прав.", ephemeral=True); return
@@ -312,25 +313,20 @@ async def setup_event_button(bot):
         try: channel = await bot.fetch_channel(EVENT_CHANNEL_ID)
         except: return
 
-    found = False
+    embed = discord.Embed(
+        title="Организация смежек",
+        description="Создайте встречу, перенесите её на другое время или отмените. Время указывается по Москве.",
+    )
+    view = CreateEventView()
     async for msg in channel.history(limit=30):
-        if msg.author == bot.user and msg.embeds:
-            for row in msg.components:
-                for comp in row.children:
-                    if hasattr(comp, 'custom_id') and comp.custom_id == 'create_event_button':
-                        found = True
-                        if len(msg.components[0].children) < 3:
-                            embed = discord.Embed(title="📢 Управление смежками", description="Создать, отменить или перенести событие.", color=discord.Color.blue())
-                            embed.set_footer(text="Code by PAVUK")
-                            await msg.edit(embed=embed, view=CreateEventView())
-                        break
-                if found: break
-        if found: break
-    if found: return
+        if msg.author == bot.user and any(
+            getattr(comp, "custom_id", None) == "create_event_button"
+            for row in msg.components for comp in row.children
+        ):
+            await publish(channel, "events", embed, view, msg)
+            return
+    await publish(channel, "events", embed, view)
 
-    embed = discord.Embed(title="📢 Управление смежками", description="Создать, отменить или перенести событие.", color=discord.Color.blue())
-    embed.set_footer(text="Code by PAVUK")
-    await channel.send(embed=embed, view=CreateEventView())
 
 async def cleanup_event_button(bot):
     if not EVENT_CHANNEL_ID: return

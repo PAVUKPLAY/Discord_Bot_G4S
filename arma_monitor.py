@@ -1,6 +1,7 @@
 import a2s
 import re
 import discord
+from panel_art import publish
 from datetime import datetime, timezone
 import logging
 from config import SERVER_IP, SERVER_PORT, TARGET_CHANNEL_ID, ALLOWED_TAGS
@@ -131,10 +132,7 @@ async def update_status(bot, monitor_message):
                     monitor_message = msg
                     break
 
-        if monitor_message:
-            try: await monitor_message.edit(embed=embed)
-            except discord.NotFound: monitor_message = await channel.send(embed=embed)
-        else: monitor_message = await channel.send(embed=embed)
+        monitor_message = await publish(channel, "monitor", embed, message=monitor_message)
 
         await bot.change_presence(activity=discord.Game(name=f"Онлайн: {online_text}"))
         return monitor_message
