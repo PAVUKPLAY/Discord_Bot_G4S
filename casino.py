@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 import discord
 from panel_art import publish
+from casino_art import animation, card, GOLD, WHITE, RED
 from discord import ui, app_commands
 from discord.ext import commands
 from utils import has_moderator_role
@@ -326,6 +327,22 @@ class CasinoModal(ui.Modal):
         self.bet_input = ui.TextInput(label=bet_label, placeholder=f"От {MIN_BET} до {MAX_BET}", required=True)
         self.add_item(self.bet_input)
 
+async def show_art(interaction, renderer, filename, args, *, embed=None, fallback=None):
+    if not interaction.response.is_done():
+        await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        data = await asyncio.to_thread(renderer, *args)
+        file = discord.File(data, filename=filename, description=(fallback or "")[:1024])
+        if embed:
+            embed.set_image(url="attachment://" + filename)
+        await interaction.followup.send(embed=embed, file=file, ephemeral=True)
+    except (OSError, ValueError, discord.HTTPException):
+        if embed:
+            embed.remove_image()
+        await interaction.followup.send(fallback, embed=embed, ephemeral=True,
+                                        allowed_mentions=discord.AllowedMentions.none())
+
+
 class SlotsModal(CasinoModal):
     def __init__(self): super().__init__(title="🎰 Слоты")
     async def on_submit(self, interaction: discord.Interaction):
@@ -339,13 +356,16 @@ class SlotsModal(CasinoModal):
             payout = int(bet * multiplier)
             delta = payout - bet
             cog = interaction.client.get_cog("Casino")
+            await interaction.response.defer(ephemeral=True, thinking=True)
             balance = await cog.store.play(interaction.user.id, "Слоты", bet, delta)
             result = f"Выигрыш: **{fmt(payout)}**" if delta > 0 else ("Возврат части ставки." if delta == -bet // 2 else "Ставка проиграна.")
             embed = discord.Embed(title="🎰 Слоты", description=f"┏ {' │ '.join(symbols)} ┓\n\n{result}", color=discord.Color.green() if delta > 0 else discord.Color.red())
             embed.add_field(name="Ставка", value=fmt(bet)); embed.add_field(name="Изменение", value=f"{'+' if delta > 0 else ''}{fmt(delta)}"); embed.add_field(name="Баланс", value=fmt(balance))
             embed.set_footer(text="Code by PAVUK")
-            await interaction.response.send_message(embed=embed, ephemeral=True)
-        except ValueError: await interaction.response.send_message("❌ Введите корректную ставку.", ephemeral=True)
+            await show_art(interaction, animation, "slots.gif", ("slots", symbols), embed=embed)
+        except ValueError:
+            send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
+            await send("❌ Введите корректную ставку.", ephemeral=True)
 
 class CoinModal(ui.Modal):
     def __init__(self):
@@ -363,11 +383,14 @@ class CoinModal(ui.Modal):
             result = random.choice(["орёл", "решка"])
             won = result == choice; delta = bet if won else -bet
             cog = interaction.client.get_cog("Casino")
+            await interaction.response.defer(ephemeral=True, thinking=True)
             balance = await cog.store.play(interaction.user.id, "Монетка", bet, delta)
             embed = discord.Embed(title="🪙 Монетка", description=f"Выпало: **{result.capitalize()}**\n" + (f"🎉 Вы выиграли **{fmt(bet)}**!" if won else "Увы, ставка проиграна."), color=discord.Color.green() if won else discord.Color.red())
             embed.add_field(name="Баланс", value=fmt(balance)); embed.set_footer(text="Code by PAVUK")
-            await interaction.response.send_message(embed=embed, ephemeral=True)
-        except ValueError: await interaction.response.send_message("❌ Введите корректную ставку.", ephemeral=True)
+            await show_art(interaction, animation, "coin.gif", ("coin", result), embed=embed)
+        except ValueError:
+            send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
+            await send("❌ Введите корректную ставку.", ephemeral=True)
 
 class RouletteModal(ui.Modal):
     def __init__(self):
@@ -395,12 +418,15 @@ class RouletteModal(ui.Modal):
             else: await interaction.response.send_message("❌ Неверный тип ставки.", ephemeral=True); return
             payout = bet * multiplier if won else 0; delta = payout - bet
             cog = interaction.client.get_cog("Casino")
+            await interaction.response.defer(ephemeral=True, thinking=True)
             balance = await cog.store.play(interaction.user.id, "Рулетка", bet, delta)
             color = discord.Color.dark_grey() if spin == 0 else (discord.Color.red() if spin in red_numbers else discord.Color.from_rgb(25, 25, 25))
             embed = discord.Embed(title="🎡 Рулетка G4S", description=f"Выпало: **{spin}** {'🟢' if spin == 0 else ('🔴' if spin in red_numbers else '⚫')}\n" + (f"🎉 Выигрыш: **{fmt(payout)}** монет" if won else "Ставка проиграна."), color=color)
             embed.add_field(name="Ставка", value=f"{fmt(bet)} на {t.capitalize()}"); embed.add_field(name="Баланс", value=fmt(balance)); embed.set_footer(text="Code by PAVUK")
-            await interaction.response.send_message(embed=embed, ephemeral=True)
-        except ValueError: await interaction.response.send_message("❌ Проверьте введенные данные.", ephemeral=True)
+            await show_art(interaction, animation, "roulette.gif", ("roulette", (spin, red_numbers)), embed=embed)
+        except ValueError:
+            send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
+            await send("❌ Проверьте введенные данные.", ephemeral=True)
 
 class CasinoView(ui.View):
     def __init__(self, cog):
@@ -413,9 +439,12 @@ class CasinoView(ui.View):
         return True
     @ui.button(label="🪙 Баланс", style=discord.ButtonStyle.secondary, custom_id="casino_balance", row=1)
     async def balance(self, interaction: discord.Interaction, button: ui.Button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
         balance = await self.cog.store.balance(interaction.user.id)
-        embed = discord.Embed(title="🪙 Ваш баланс", description=f"**{fmt(balance)}** монет", color=discord.Color.gold())
-        embed.set_footer(text="Code by PAVUK"); await interaction.response.send_message(embed=embed, ephemeral=True)
+        value = f"{fmt(balance)} монет"
+        await show_art(interaction, card, "balance.png",
+                       ("Ваш баланс", [(interaction.user.display_name, value, GOLD)]), fallback=value)
+
     @ui.button(label="🎁 Ежедневный", style=discord.ButtonStyle.secondary, custom_id="casino_daily", row=1)
     async def daily(self, interaction: discord.Interaction, button: ui.Button):
         ok, balance, reward = await self.cog.store.daily(interaction.user.id)
@@ -435,22 +464,33 @@ class CasinoView(ui.View):
         await interaction.response.send_message(embed=embed, view=ShopView(self.cog), ephemeral=True)
     @ui.button(label="🏆 Лидеры", style=discord.ButtonStyle.secondary, custom_id="casino_leaders", row=2)
     async def leaders(self, interaction: discord.Interaction, button: ui.Button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
         rows = await self.cog.store.leaderboard(10)
-        if not rows: await interaction.response.send_message("Пока нет игроков.", ephemeral=True); return
-        lines = []
-        for i, r in enumerate(rows, 1):
-            u = interaction.client.get_user(int(r['user_id']))
-            name = u.display_name if u else f"Игрок {r['user_id']}"
-            lines.append(f"**{i}.** {discord.utils.escape_markdown(name)} — **{fmt(int(r['balance']))}**")
-        embed = discord.Embed(title="🏆 Лидеры казино", description="\n".join(lines), color=discord.Color.gold())
-        embed.set_footer(text="Code by PAVUK"); await interaction.response.send_message(embed=embed, ephemeral=True)
+        ranking = []
+        medals = (GOLD, "#dce4ef", "#df9464")
+        for i, row in enumerate(rows):
+            member = interaction.guild.get_member(int(row["user_id"]))
+            name = member.display_name if member else f"Игрок {row['user_id']}"
+            ranking.append((f"{i + 1}. {name}", fmt(int(row["balance"])), medals[i] if i < 3 else WHITE))
+        ranking = ranking or [("Пока нет игроков", "", WHITE)]
+        await show_art(interaction, card, "leaders.png", ("Лидеры казино", ranking),
+                       fallback="\n".join(f"{name} · {value}" for name, value, _ in ranking)[:2000])
+
     @ui.button(label="📜 История", style=discord.ButtonStyle.secondary, custom_id="casino_history", row=2)
     async def history(self, interaction: discord.Interaction, button: ui.Button):
+        await interaction.response.defer(ephemeral=True, thinking=True)
         rows = await self.cog.store.history(interaction.user.id)
-        if not rows: await interaction.response.send_message("История пуста.", ephemeral=True); return
-        lines = [f"`{r['created_at']}` · **{r['game']}** · ставка {fmt(int(r['bet']))} · {'+' if int(r['delta'])>0 else ''}{fmt(int(r['delta']))} · баланс {fmt(int(r['balance_after']))}" for r in rows]
-        embed = discord.Embed(title="📜 История казино", description="\n".join(lines), color=discord.Color.blurple())
-        embed.set_footer(text="Code by PAVUK"); await interaction.response.send_message(embed=embed, ephemeral=True)
+        entries = []
+        for row in rows:
+            delta = int(row["delta"])
+            entries.extend([
+                (f"{row['game']} · {row['created_at']}", f"{delta:+,}".replace(",", " "), GOLD if delta >= 0 else RED),
+                (f"Ставка · {fmt(int(row['bet']))}", f"Баланс · {fmt(int(row['balance_after']))}", WHITE),
+            ])
+        entries = entries or [("История пуста", "", WHITE)]
+        await show_art(interaction, card, "history.png", ("История казино", entries),
+                       fallback="\n".join(f"{name} · {value}" for name, value, _ in entries)[:2000])
+
     @ui.button(label="🎰 Слоты", style=discord.ButtonStyle.danger, custom_id="casino_slots", row=0)
     async def slots(self, interaction: discord.Interaction, button: ui.Button): await interaction.response.send_modal(SlotsModal())
     @ui.button(label="🪙 Монетка", style=discord.ButtonStyle.danger, custom_id="casino_coin", row=0)
