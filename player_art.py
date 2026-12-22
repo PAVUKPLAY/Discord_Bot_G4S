@@ -3,7 +3,7 @@ import io
 import math
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import GifImagePlugin, Image, ImageDraw, ImageFont
 
 
 def render_banner(title, moving):
@@ -29,30 +29,39 @@ def render_banner(title, moving):
     title = " ".join(title.split())[:140]
     phrase = title + "     //     G4S     //     "
     length = max(1, round(font.getlength(phrase)))
-    count = min(180, max(48, length // 4)) if moving else 1
-    frames = []
-    for index in range(count):
-        frame = palette.copy()
-        draw = ImageDraw.Draw(frame)
-        offset = round(index * length / count)
-        for x in range(60 - offset, 480, length):
-            label = phrase if moving else title
-            draw.text((x, 181), label, font=font, fill=246, anchor="lm")
-            draw.text((x, 180), label, font=font, fill=242, anchor="lm")
-            if not moving:
-                break
-        frame.paste(palette.crop((0, 160, 60, 202)), (0, 160))
-        for bar in range(7):
-            height = 3 + round(8 * abs(math.sin(index * math.tau * 3 / count + bar * .8)))
-            x = 14 + bar * 5
-            draw.rectangle((x, 181 - height, x + 2, 181 + height), fill=240)
-        draw.line((52, 170, 52, 191), fill=241)
-        frame.paste(palette.crop((445, 160, 480, 202)), (445, 160))
-        for x in (446, 455, 464):
-            draw.polygon([(x, 191), (x + 7, 171), (x + 12, 171), (x + 5, 191)], fill=240)
-        frames.append(frame)
+    cloth.line((52, 170, 52, 191), fill=241)
+    for x in (446, 455, 464):
+        cloth.polygon([(x, 191), (x + 7, 171), (x + 12, 171), (x + 5, 191)], fill=240)
+
+    # Render once, then slide a 385-pixel window by exactly one pixel per frame.
+    mask = Image.new("1", (length + 385, 26))
+    lettering = ImageDraw.Draw(mask)
+    for x in range(0, mask.width, length):
+        lettering.text((x, 12), phrase if moving else title, font=font, fill=1, anchor="lm")
+        if not moving:
+            break
+    strip = palette.crop((14, 168, 445, 194))
+    cycles = max(1, round(length / 80))
     output = io.BytesIO()
-    frames[0].save(output, "GIF", save_all=True, append_images=frames[1:], loop=0,
-                   duration=max(80, round(length * 20 / count)), optimize=False, disposal=1)
+    header, _ = GifImagePlugin.getheader(palette, info={"loop": 0, "optimize": False})
+    output.writelines(header)
+    # Stream only the changing strip after the first frame to bound memory use.
+    for index in range(length if moving else 1):
+        frame = strip.copy()
+        window = mask.crop((index, 0, index + 385, 26))
+        frame.paste(246, (46, 1, 431, 27), window)
+        frame.paste(242, (46, 0, 431, 26), window)
+        draw = ImageDraw.Draw(frame)
+        for bar in range(7):
+            phase = index * math.tau * cycles / length + bar * .8
+            height = 3 + round(8 * abs(math.sin(phase)))
+            x = bar * 5
+            draw.rectangle((x, 13 - height, x + 2, 13 + height), fill=240)
+        if index == 0:
+            palette.paste(frame, (14, 168))
+            frame = palette
+        offset = (14, 168) if index else (0, 0)
+        output.writelines(GifImagePlugin.getdata(frame, offset=offset, duration=30, disposal=1))
+    output.write(b";")
     output.seek(0)
     return output
