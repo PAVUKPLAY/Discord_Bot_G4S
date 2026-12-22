@@ -3,6 +3,7 @@ import json
 import logging
 import re
 import sys
+import time
 from collections import defaultdict, deque
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlsplit
@@ -12,6 +13,7 @@ import discord
 from discord import ui
 
 log = logging.getLogger(__name__)
+youtube_retry_at = 0.0
 
 
 class Metadata(HTMLParser):
@@ -31,6 +33,8 @@ def identify(query):
     url = urlsplit(query if "://" in query else "https://" + query)
     host = (url.hostname or "").removeprefix("www.")
     path = url.path.rstrip("/")
+    if host in {"soundcloud.com", "m.soundcloud.com"} and re.fullmatch(r"/[\w-]+/[\w-]+", path):
+        return "SoundCloud", "https://soundcloud.com" + path
     if host in {"youtube.com", "music.youtube.com", "m.youtube.com", "youtu.be"}:
         video = parse_qs(url.query).get("v", [""])[0]
         if host == "youtu.be" or path.startswith(("/shorts/", "/embed/")):
@@ -72,17 +76,47 @@ async def public_title(url):
     return title[:180]
 
 
+async def youtube_title(url):
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
+        async with session.get("https://www.youtube.com/oembed", params={"url": url, "format": "json"}) as response:
+            response.raise_for_status()
+            return (await response.json()).get("title", "").strip()[:180]
+
+
 async def resolve(query):
     service, target = identify(query)
-    if service not in {"YouTube", "VK Видео"}:
-        if service != "Поиск":
-            target = await public_title(target)
-        target = "ytsearch1:" + target
-        service += " → YouTube"
+    if service in {"VK Видео", "SoundCloud"}:
+        return await extract(service, target)
+    direct = service == "YouTube"
+    if not direct and service != "Поиск":
+        target = await public_title(target)
+    if time.monotonic() >= youtube_retry_at:
+        try:
+            if direct:
+                return await extract(service, target)
+            return await extract(service + " → YouTube", "ytsearch1:" + target)
+        except (ValueError, asyncio.TimeoutError):
+            log.info("Поиск альтернативной записи на SoundCloud")
+    if direct:
+        try:
+            target = await youtube_title(target)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            target = ""
+        if not target:
+            raise ValueError("YouTube недоступен. Введи название и исполнителя для поиска на SoundCloud.")
+    return await extract(service + " → SoundCloud", "scsearch5:" + target)
+
+
+async def extract(service, target):
+    global youtube_retry_at
+    options = ["--ignore-errors", "--max-downloads", "1"] if target.startswith("scsearch5:") else []
+    formats = "bestaudio[protocol=https]/best[protocol=https]"
+    if service.endswith("SoundCloud"):
+        formats += "/bestaudio[protocol^=m3u8]"
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-X", "utf8", "-m", "yt_dlp", "--ignore-config", "--no-playlist",
         "--no-warnings", "--socket-timeout", "10", "--retries", "1",
-        "--match-filter", "!is_live", "-f", "bestaudio[protocol=https]/best[protocol=https]",
+        "--match-filter", "!is_live", "-f", formats, *options,
         "--simulate", "--print", "%(.{title,url})j", "--", target,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
@@ -92,8 +126,12 @@ async def resolve(query):
         if process.returncode is None:
             process.kill()
             await process.wait()
-    if process.returncode or not output.strip():
+    # A skipped search result can set a nonzero exit code even when a later match succeeds.
+    if not output.strip():
         lines = errors.decode("utf-8", "replace").splitlines()
+        if service.endswith("YouTube") and b"Sign in to confirm" in errors:
+            youtube_retry_at = time.monotonic() + 600
+            log.warning("YouTube запросил вход. На 10 минут переключаю поиск на SoundCloud.")
         reason = next((line for line in lines if "ERROR:" in line), "Нет подходящего аудиопотока")
         log.warning("yt-dlp (%s), код %s: %s", service, process.returncode,
                     re.sub(r"https?://\S+", "[URL]", reason)[:350])
@@ -180,7 +218,11 @@ class MusicManager:
                 self.tasks.pop(guild)
                 self.active_query.pop(guild, None)
                 self.current.pop(guild, None)
-                await self.restore(guild)
+                vc = radio.voice_clients.get(guild)
+                if guild in radio.playback_ids and vc and vc.is_playing():
+                    await radio.update_control_panel(guild)
+                else:
+                    await self.restore(guild)
 
     async def restore(self, guild):
         radio = self.radio
@@ -200,7 +242,7 @@ class MusicManager:
 
 class AddTrack(ui.Modal, title="Добавить музыку"):
     query = ui.TextInput(label="Название или ссылка на один трек",
-                         placeholder="YouTube, Spotify, Яндекс Музыка, VK", max_length=400)
+                         placeholder="YouTube, Spotify, Яндекс Музыка, VK, SoundCloud", max_length=400)
 
     def __init__(self, view):
         super().__init__(timeout=300)
