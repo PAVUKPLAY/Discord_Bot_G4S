@@ -1,8 +1,9 @@
-discord.py[voice]>=2.7.1,<3
+discord.py[voice]==2.7.1
 python-a2s
 aiohttp
 PyNaCl
-davey
+# discord.py 2.7.1 uses the pre-0.2 DAVE transition API.
+davey==0.1.5
 ffmpeg-python
 pydub
 faster-whisper
