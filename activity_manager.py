@@ -1,4 +1,7 @@
 from contextlib import closing
+import asyncio
+import io
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 import discord
 from panel_art import publish
@@ -24,6 +27,63 @@ def fmt_time(seconds: int) -> str:
     if h > 0:
         return f"{h} ч. {m} мин."
     return f"{m} мин."
+
+def profile_values(stats, balance):
+    def number(value):
+        return f"{value:,}".replace(",", " ")
+
+    return [
+        ("Сегодня · голос", fmt_time(stats["voice_daily"])),
+        ("Сегодня · сообщения", number(stats["messages_daily"])),
+        ("Всего · голос", fmt_time(stats["voice_total"])),
+        ("Всего · сообщения", number(stats["messages_total"])),
+        ("Баланс казино", number(balance) if balance is not None else "—"),
+        ("Учёт с", stats["join_date"] or "—"),
+    ]
+
+
+def render_profile(name, avatar, values):
+    with Image.open(Path(__file__).with_name("profile.jpg")) as background:
+        card = background.convert("RGB")
+    draw = ImageDraw.Draw(card)
+    path = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
+    def font(size):
+        return ImageFont.truetype(str(path) if path.exists() else "arialbd.ttf", size)
+
+    def fitted(x, y, text, size, width):
+        face = font(size)
+        while face.getlength(text) > width and size > 19:
+            size -= 1
+            face = font(size)
+        if face.getlength(text) > width:
+            while face.getlength(text + "…") > width:
+                text = text[:-1]
+            text += "…"
+        draw.text((x, y), text, font=face, fill="#faf7ef", anchor="lm")
+
+    draw.ellipse((48, 41, 176, 169), fill="#1d191b", outline="#e52132", width=4)
+    if avatar:
+        with Image.open(io.BytesIO(avatar)) as image:
+            photo = ImageOps.fit(image.convert("RGB"), (114, 114))
+        mask = Image.new("L", photo.size)
+        ImageDraw.Draw(mask).ellipse((0, 0, 113, 113), fill=255)
+        card.paste(photo, (55, 48), mask)
+    else:
+        draw.text((112, 105), name[:2].upper(), anchor="mm", font=font(36), fill="white")
+    draw.text((202, 63), "G4S   //   ЛИЧНЫЙ ПРОФИЛЬ", fill="#ff4955", font=font(19))
+    fitted(201, 119, name, 39, 440)
+    draw.line((52, 189, 595, 189), fill="#bb1b29", width=2)
+    draw.line((312, 212, 312, 418), fill="#53494a", width=2)
+    for index, (label, value) in enumerate(values):
+        x = 54 if index % 2 == 0 else 337
+        y = 206 + 77 * (index // 2)
+        draw.text((x, y), label, font=font(18), fill="#c8c3c0")
+        fitted(x, y + 44, value, 28, 245)
+    output = io.BytesIO()
+    card.save(output, "PNG")
+    output.seek(0)
+    return output
+
 
 class ActivityStore:
     def __init__(self, path: Path = DB_PATH):
@@ -156,39 +216,30 @@ class ActivityView(ui.View):
 
     @ui.button(label="👤 Мой профиль", style=discord.ButtonStyle.danger, custom_id="act_profile")
     async def my_profile(self, interaction: discord.Interaction, button: ui.Button):
-        # 1. Получаем активность
-        stats = await interaction.client.loop.run_in_executor(None, self.cog.store.get_user_stats, interaction.user.id)
-        
-        # 2. Получаем баланс казино (если модуль загружен)
-        casino_balance = 0
-        casino_cog = interaction.client.get_cog("Casino")
-        if casino_cog:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        user = interaction.user
+        stats = await asyncio.to_thread(self.cog.store.get_user_stats, user.id)
+        balance = None
+        casino = interaction.client.get_cog("Casino")
+        if casino:
             try:
-                casino_balance = await casino_cog.store.balance(interaction.user.id)
+                balance = await casino.store.balance(user.id)
             except Exception:
-                pass
-
-        embed = discord.Embed(title="👤 Ваш профиль", color=discord.Color.blue())
-        embed.set_thumbnail(url=interaction.user.display_avatar.url)
-        
-        if not stats:
-            embed.description = "Вы пока не проявляли активности. Общайтесь и сидите в войсах!"
-        else:
-            join_date = stats['join_date'] if stats['join_date'] else "Неизвестно"
-            
-            embed.add_field(name="💰 Баланс казино", value=f"`{casino_balance} монет`", inline=True)
-            embed.add_field(name="📅 Активность отслеживается с", value=f"`{join_date}`", inline=True)
-            embed.add_field(name="⠀", value="⠀", inline=True) # пустышка для ровной сетки
-            
-            embed.add_field(name="🎙️ В голосовых (всего)", value=f"`{fmt_time(stats['voice_total'])}`", inline=True)
-            embed.add_field(name="💬 Сообщений (всего)", value=f"`{stats['messages_total']} шт.`", inline=True)
-            embed.add_field(name="⠀", value="⠀", inline=True)
-            
-            embed.add_field(name="🎙️ В голосовых (сегодня)", value=f"`{fmt_time(stats['voice_daily'])}`", inline=True)
-            embed.add_field(name="💬 Сообщений (сегодня)", value=f"`{stats['messages_daily']} шт.`", inline=True)
-            
-        embed.set_footer(text="Code by PAVUK")
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+                logger.exception("Не удалось получить баланс для профиля")
+        avatar = None
+        try:
+            avatar = await asyncio.wait_for(user.display_avatar.with_size(256).with_format("png").read(), 5)
+        except (discord.HTTPException, asyncio.TimeoutError):
+            logger.warning("Аватар недоступен, использую инициалы")
+        values = profile_values(stats, balance)
+        summary = " · ".join(f"{label}: {value}" for label, value in values)
+        try:
+            card = await asyncio.to_thread(render_profile, user.display_name, avatar, values)
+            file = discord.File(card, filename="g4s-profile.png", description=summary)
+            await interaction.followup.send(file=file, ephemeral=True)
+        except (OSError, ValueError, discord.Forbidden):
+            logger.exception("Не удалось показать карточку профиля")
+            await interaction.followup.send(summary, ephemeral=True)
 
     @ui.button(label="🕒 Топ за сегодня", style=discord.ButtonStyle.secondary, custom_id="act_daily")
     async def daily_leaders(self, interaction: discord.Interaction, button: ui.Button):

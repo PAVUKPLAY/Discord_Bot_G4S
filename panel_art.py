@@ -42,12 +42,13 @@ def animate(draw, name, t):
                               (x+r,y), (x+2,y+2), (x,y+r), (x-2,y+2)], fill=242)
                 draw.ellipse((x-2,y-2,x+2,y+2), fill=241)
     else:
-        for j in range(12):
-            angle = a - j * .024
-            draw.line((256, 91, 256 + 65 * math.cos(angle), 91 + 65 * math.sin(angle)),
-                      fill=242 if j == 0 else 240 if j < 4 else 244)
+        for j in range(36, -1, -1):
+            angle = a - j * .013
+            draw.line((256, 91, 256 + 68 * math.cos(angle), 91 + 68 * math.sin(angle)),
+                      fill=242 if j == 0 else 245 + j // 4)
         for x, y in [(219, 63), (233, 51), (227, 122), (293, 116)]:
             age = (t - math.atan2(y-91, x-256) / math.tau) % 1
+            draw.ellipse((x-2,y-2,x+2,y+2), fill=242 if age < .24 else 240)
             if age < .24:
                 r = 3 + int(age * 35)
                 draw.ellipse((x-r,y-r,x+r,y+r), outline=242 if age < .09 else 240)
@@ -59,6 +60,17 @@ def render(name):
         base = sheet.crop((0, index * 180, 540, (index + 1) * 180))
     canvas = Image.new("RGB", (540, 220), "#101012")
     canvas.paste(base)
+    if name == "monitor":
+        # Replace the entire printed scope, including the baked-in sweep.
+        grid = ImageDraw.Draw(canvas)
+        grid.ellipse((184, 19, 328, 163), fill="#140307", outline="#9e1422", width=2)
+        for radius in (17, 34, 51, 68):
+            grid.ellipse((256-radius, 91-radius, 256+radius, 91+radius), outline="#97101c")
+        for degree in range(0, 360, 5):
+            angle = math.radians(degree)
+            dx, dy = math.cos(angle), math.sin(angle)
+            inner = 0 if degree % 90 == 0 else 62 if degree % 30 == 0 else 66
+            grid.line((256+inner*dx, 91+inner*dy, 256+68*dx, 91+68*dy), fill="#b41724")
     font = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
     face = ImageFont.truetype(str(font) if font.exists() else "arialbd.ttf", 17)
     ink = ImageDraw.Draw(canvas)
@@ -71,7 +83,8 @@ def render(name):
         ink.polygon([(x,209),(x+7,190),(x+12,190),(x+5,209)], fill="#e81927")
     ink.text((270, 199), "G4S   //   " + LABELS[name], anchor="mm", font=face, fill="#edeae6")
     base = canvas.quantize(240)
-    base.putpalette(base.getpalette()[:720] + [245,25,40,255,203,94,255,249,230,25,15,12,168,10,22])
+    trail = [channel for i in range(10) for channel in (255 - i * 22, 30 - i * 3, 40 - i * 3)]
+    base.putpalette(base.getpalette()[:720] + [245,25,40,255,203,94,255,249,230,25,15,12,168,10,22] + trail)
     stream = io.BytesIO()
     header, _ = GifImagePlugin.getheader(base, info={"loop": 0, "optimize": False})
     stream.writelines(header)
@@ -91,7 +104,8 @@ def render(name):
 
 
 async def publish(channel, name, embed, view=None, message=None):
-    filename = f"g4s-{name}-v1.gif"
+    version = 2 if name == "monitor" else 1
+    filename = f"g4s-{name}-v{version}.gif"
     embed.colour = 0xDC1425
     payload = {"embed": embed}
     if view is not None:
