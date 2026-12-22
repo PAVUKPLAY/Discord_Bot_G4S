@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 import audioop
+from collections import defaultdict
 from discord import FFmpegPCMAudio, PCMVolumeTransformer, ui
 from urllib.parse import urlparse
 from config import RADIO_VOICE_CHANNEL_ID, RADIO_TEXT_CHANNEL_ID, RADIO_DEFAULT_STATION, RADIO_DEFAULT_VOLUME
@@ -111,6 +112,44 @@ class RadioManager:
         self.volumes = {}
         self.music = MusicManager(self)
         self.monitors = {}
+        self.recoveries = {}
+        self.dave_attempts = defaultdict(int)
+        self.panel_locks = defaultdict(asyncio.Lock)
+        self.panel_tasks = {}
+        self.panel_dirty = set()
+
+    async def _recover_voice(self, guild_id, vc):
+        channel = vc.channel
+        self.playback_ids.pop(guild_id, None)
+        self.voice_clients.pop(guild_id, None)
+        task = self.music.tasks.pop(guild_id, None)
+        if task:
+            query = self.music.active_query.pop(guild_id, None)
+            if query:
+                self.music.queues[guild_id].appendleft(query)
+            self.music.current.pop(guild_id, None)
+            self.music.finished.pop(guild_id, None)
+            task.cancel()
+        try:
+            await vc.disconnect(force=True)
+            for delay in (2, 8):
+                await asyncio.sleep(delay)
+                if not get_status("radio_enabled", True):
+                    return
+                if await self.connect_voice(channel):
+                    break
+            else:
+                logger.error("Голос G4S: подключение не восстановлено")
+                return
+            if self.music.queues[guild_id]:
+                self.music.tasks[guild_id] = asyncio.create_task(self.music.run(guild_id))
+            else:
+                await self.music.restore(guild_id)
+        except Exception:
+            logger.exception("Ошибка восстановления голоса G4S")
+        finally:
+            self.recoveries.pop(guild_id, None)
+            await self.update_control_panel(guild_id)
 
     def _get_volume(self, guild_id: int) -> float:
         return self.volumes.get(guild_id, RADIO_DEFAULT_VOLUME)
@@ -141,6 +180,7 @@ class RadioManager:
         previous = None
         next_report = time.monotonic() + 5
         last_state = None
+        waiting_since = None
         while vc.source is source and vc.is_connected():
             blocked = self._blocked(vc)
             if time.monotonic() >= next_report:
@@ -149,7 +189,23 @@ class RadioManager:
                 version = getattr(connection, "dave_protocol_version", None)
                 ready = getattr(connection, "can_encrypt", False)
                 state = (listeners, version, ready)
+                if listeners and version and not ready and not blocked and not vc.is_paused():
+                    now = time.monotonic()
+                    if waiting_since is None:
+                        waiting_since = now
+                    attempts = self.dave_attempts[guild_id]
+                    if attempts < 2 and now - waiting_since >= (15 if attempts == 0 else 45):
+                        if guild_id not in self.recoveries and self.voice_clients.get(guild_id) is vc:
+                            logger.warning("Голос G4S: DAVE не готов, переподключение %d/2", attempts + 1)
+                            self.dave_attempts[guild_id] += 1
+                            self.recoveries[guild_id] = asyncio.create_task(self._recover_voice(guild_id, vc))
+                            return
+                else:
+                    waiting_since = None
+                    if ready or not listeners:
+                        self.dave_attempts.pop(guild_id, None)
                 if state != last_state:
+                    await self.update_control_panel(guild_id)
                     logger.info("Голос G4S: слушателей %d, DAVE %s, готов %s, RTP seq %s, кадров %d",
                                 *state, vc.sequence, source.frames)
                     if listeners and ready and vc.is_playing() and not blocked:
@@ -167,10 +223,7 @@ class RadioManager:
                 logger.info("Аудио G4S: %s, кадров %d, громкость %.0f%%",
                             status, source.frames, source.volume * 100)
                 previous = status
-                try:
-                    await asyncio.wait_for(self.update_control_panel(guild_id), timeout=5)
-                except asyncio.TimeoutError:
-                    logger.warning("Панель радио не ответила за 5 секунд")
+                await self.update_control_panel(guild_id)
             if vc.source is not source:
                 return
             if vc.is_paused() or source.volume == 0:
@@ -232,7 +285,7 @@ class RadioManager:
                     return None
             return vc
         try:
-            vc = await channel.connect(timeout=25, reconnect=True, self_deaf=True, self_mute=False)
+            vc = await channel.connect(timeout=25, reconnect=True, self_deaf=False, self_mute=False)
             self.voice_clients[guild_id] = vc
             return vc
         except Exception:
@@ -240,6 +293,12 @@ class RadioManager:
             return None
 
     async def disconnect_voice(self, guild_id: int) -> str:
+        recovery = self.recoveries.get(guild_id)
+        if recovery:
+            recovery.cancel()
+            await asyncio.gather(recovery, return_exceptions=True)
+            self.recoveries.pop(guild_id, None)
+        self.dave_attempts.pop(guild_id, None)
         self.music.cancel(guild_id)
         vc = self.voice_clients.get(guild_id)
         self.playback_ids.pop(guild_id, None)
@@ -442,6 +501,9 @@ class RadioManager:
         vc = self.voice_clients.get(guild_id)
         if vc and vc.is_playing():
             status = self._blocked(vc)
+            if (not status and getattr(vc._connection, "dave_protocol_version", 0)
+                    and not vc._connection.can_encrypt and any(not m.bot for m in vc.channel.members)):
+                status = "⚠️ DAVE не готов" if self.dave_attempts[guild_id] >= 2 else "⏳ Подключение DAVE"
             if not status:
                 source = vc.source
                 audible = getattr(source, "audible", False) and time.monotonic() - source.last_sound < 5
@@ -467,6 +529,10 @@ class RadioManager:
         return embed
 
     async def ensure_control_panel(self, bot, channel_id: int):
+        async with self.panel_locks[channel_id]:
+            await self._find_panel(bot, channel_id)
+
+    async def _find_panel(self, bot, channel_id):
         channel = bot.get_channel(channel_id)
         if not channel:
             try: channel = await bot.fetch_channel(channel_id)
@@ -478,7 +544,10 @@ class RadioManager:
                     for comp in row.children:
                         if hasattr(comp, "custom_id") and comp.custom_id == "radio_change":
                             view = RadioControlView(self)
-                            await msg.edit(embed=self._build_embed(guild_id), view=view)
+                            try:
+                                msg = await msg.edit(embed=self._build_embed(guild_id), view=view)
+                            except discord.NotFound:
+                                continue
                             self.control_messages[guild_id] = msg
                             self.control_views[guild_id] = view
                             return
@@ -489,11 +558,31 @@ class RadioManager:
         self.control_views[guild_id] = view
 
     async def update_control_panel(self, guild_id: int):
-        msg = self.control_messages.get(guild_id)
-        if not msg: return
-        try: await msg.edit(embed=self._build_embed(guild_id), view=self.control_views.get(guild_id))
-        except discord.HTTPException:
-            logger.exception("Ошибка обновления панели радио")
+        if guild_id not in self.control_messages:
+            return
+        self.panel_dirty.add(guild_id)
+        task = self.panel_tasks.get(guild_id)
+        if not task or task.done():
+            self.panel_tasks[guild_id] = asyncio.create_task(self._flush_panel(guild_id))
+
+    async def _flush_panel(self, guild_id):
+        while guild_id in self.panel_dirty:
+            await asyncio.sleep(2)
+            async with self.panel_locks[RADIO_TEXT_CHANNEL_ID]:
+                self.panel_dirty.discard(guild_id)
+                msg = self.control_messages.get(guild_id)
+                if not msg:
+                    return
+                embed = self._build_embed(guild_id)
+                if msg.embeds and msg.embeds[0].to_dict() == embed.to_dict():
+                    continue
+                try:
+                    try:
+                        self.control_messages[guild_id] = await msg.edit(embed=embed)
+                    except discord.NotFound:
+                        await self._find_panel(self.bot, RADIO_TEXT_CHANNEL_ID)
+                except discord.HTTPException:
+                    logger.exception("Ошибка обновления панели радио")
 
 class OpenChangeModalView(ui.View):
     def __init__(self, radio_manager: RadioManager):

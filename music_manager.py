@@ -93,9 +93,10 @@ async def resolve(query):
             process.kill()
             await process.wait()
     if process.returncode or not output.strip():
-        reason = errors.decode("utf-8", "replace").splitlines()
-        if reason:
-            log.warning("yt-dlp: %s", re.sub(r"https?://\S+", "[URL]", reason[0])[:250])
+        lines = errors.decode("utf-8", "replace").splitlines()
+        reason = next((line for line in lines if "ERROR:" in line), "Нет подходящего аудиопотока")
+        log.warning("yt-dlp (%s), код %s: %s", service, process.returncode,
+                    re.sub(r"https?://\S+", "[URL]", reason)[:350])
         raise ValueError("Запись недоступна. Попробуй другое название или ссылку.")
     result = json.loads(output.decode("utf-8").splitlines()[0])
     if not result["url"].startswith("https://"):
@@ -110,6 +111,7 @@ class MusicManager:
         self.tasks = {}
         self.current = {}
         self.finished = {}
+        self.active_query = {}
 
     def cancel(self, guild):
         task = self.tasks.pop(guild, None)
@@ -118,6 +120,7 @@ class MusicManager:
         self.queues.pop(guild, None)
         self.current.pop(guild, None)
         self.finished.pop(guild, None)
+        self.active_query.pop(guild, None)
 
     def add(self, guild, query):
         identify(query)
@@ -136,6 +139,7 @@ class MusicManager:
         try:
             while self.queues[guild]:
                 query = self.queues[guild].popleft()
+                self.active_query[guild] = query
                 self.current[guild] = "Ищу запись…"
                 await radio.update_control_panel(guild)
                 try:
@@ -162,6 +166,9 @@ class MusicManager:
                     error = await done
                     if error:
                         raise error
+                except ValueError as error:
+                    log.warning("Трек пропущен: %s", error)
+                    await radio._notify("⚠️ " + str(error))
                 except Exception as error:
                     log.warning("Трек пропущен: %s", type(error).__name__, exc_info=True)
                     await radio._notify("⚠️ Трек недоступен. Попробуйте указать исполнителя и название.")
@@ -171,6 +178,7 @@ class MusicManager:
         finally:
             if self.tasks.get(guild) is asyncio.current_task():
                 self.tasks.pop(guild)
+                self.active_query.pop(guild, None)
                 self.current.pop(guild, None)
                 await self.restore(guild)
 
