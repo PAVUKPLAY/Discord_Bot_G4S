@@ -11,6 +11,7 @@ from config import RADIO_VOICE_CHANNEL_ID, RADIO_TEXT_CHANNEL_ID, RADIO_DEFAULT_
 from utils import has_moderator_role
 from toggle_manager import get_status
 from music_manager import MusicControls, MusicManager
+from player_art import render_banner
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +118,8 @@ class RadioManager:
         self.panel_locks = defaultdict(asyncio.Lock)
         self.panel_tasks = {}
         self.panel_dirty = set()
+        self.panel_state = {}
+        self.banner_keys = {}
 
     async def _recover_voice(self, guild_id, vc):
         channel = vc.channel
@@ -180,6 +183,7 @@ class RadioManager:
         previous = None
         next_report = time.monotonic() + 5
         last_state = None
+        last_tick = -1
         waiting_since = None
         while vc.source is source and vc.is_connected():
             blocked = self._blocked(vc)
@@ -189,6 +193,10 @@ class RadioManager:
                 version = getattr(connection, "dave_protocol_version", None)
                 ready = getattr(connection, "can_encrypt", False)
                 state = (listeners, version, ready)
+                tick = source.frames // 500
+                if tick != last_tick and guild_id in self.music.finished:
+                    last_tick = tick
+                    await self.update_control_panel(guild_id)
                 if listeners and version and not ready and not blocked and not vc.is_paused():
                     now = time.monotonic()
                     if waiting_since is None:
@@ -510,23 +518,62 @@ class RadioManager:
                 status = "🟢 Играет" if audible else "⏳ Ожидание звука"
         elif vc and vc.is_paused(): status = "⏸️ Пауза"
         else: status = "⏹️ Остановлено"
-        volume_pct = int(self._get_volume(guild_id) * 100)
-        embed = discord.Embed(
-            title="📻 Радио G4S",
-            description=f"**Станция:** {current}\n**Статус:** {status}\n**Громкость:** 🔊 {volume_pct}%",
-            color=discord.Color.purple()
-        )
-        if guild_id in self.music.tasks:
-            embed.title = "🎵 Музыка G4S"
-            title = self.music.current.get(guild_id, "Ищу запись…")
-            embed.description = discord.utils.escape_markdown(title)
-            if guild_id in self.music.finished:
-                embed.description += f"\n{status}"
-            embed.add_field(name="В очереди", value=str(len(self.music.queues[guild_id])))
-            embed.add_field(name="Громкость", value=f"{volume_pct}%")
-            embed.add_field(name="После очереди", value=current[:1000], inline=False)
-        embed.set_footer(text="Смена станции — голосование | Code by PAVUK")
+        music = guild_id in self.music.finished
+        searching = guild_id in self.music.tasks and not music
+        station = "Прямой эфир" if current.startswith(("http://", "https://")) else current
+        title = self.music.current[guild_id] if music else station
+        name, _, provider = title.rpartition(" · ") if music else (station, "", "")
+        listeners = sum(not m.bot for m in vc.channel.members) if vc and vc.is_connected() else 0
+        embed = discord.Embed(title=discord.utils.escape_markdown(name or title)[:250],
+                              color=0x9E63FF if music else 0x36DADD)
+        embed.set_author(name="G4S   /   " + (provider or "РАДИО"))
+        embed.description = status
+        if searching:
+            embed.description += "   ·   🔎 Ищу трек…"
+        if music and vc and vc.source:
+            source = vc.source
+            cover = getattr(source, "thumbnail", None)
+            if isinstance(cover, str) and cover.startswith("https://") and len(cover) < 2000:
+                embed.set_thumbnail(url=cover)
+            seconds = source.frames // 50
+            duration = getattr(source, "duration", None)
+            if isinstance(duration, (float, int)) and duration >= 1:
+                total = int(duration)
+                seconds = min(seconds, total)
+                position = round(15 * seconds / total)
+                bar = "━" * position + "●" + "─" * (15 - position)
+                embed.description += f"\n`{seconds // 60}:{seconds % 60:02} {bar} {total // 60}:{total % 60:02}`"
+            else:
+                embed.description += f"   ·   `{seconds // 60}:{seconds % 60:02}`"
+        queue = self.music.queues.get(guild_id, ())
+        volume = round(self._get_volume(guild_id) * 100)
+        embed.add_field(name="Громкость", value=f"🔊 {volume}%")
+        embed.add_field(name="Слушатели", value=str(listeners))
+        embed.add_field(name="В очереди", value=str(len(queue)))
+        if queue:
+            upcoming = "Трек по ссылке" if "://" in queue[0] else queue[0]
+            embed.set_footer(text="Далее   •   " + upcoming[:90])
+        elif music:
+            embed.set_footer(text="После трека   •   " + station[:90])
         return embed
+
+    async def _panel_payload(self, guild_id, *, initial=False):
+        embed = self._build_embed(guild_id)
+        vc = self.voice_clients.get(guild_id)
+        moving = bool(vc and vc.is_playing())
+        key = (embed.title, embed.author.name, moving)
+        payload = {"embed": embed}
+        if initial or self.banner_keys.get(guild_id) != key:
+            try:
+                title = discord.utils.remove_markdown(embed.title.replace("\\", ""))
+                stream = await asyncio.to_thread(render_banner, title, moving)
+                payload["attachments"] = [discord.File(stream, filename="g4s.gif")]
+            except Exception:
+                logger.exception("Не удалось создать баннер G4S")
+                payload["attachments"] = []
+                return payload, None
+        embed.set_image(url="attachment://g4s.gif")
+        return payload, key
 
     async def ensure_control_panel(self, bot, channel_id: int):
         async with self.panel_locks[channel_id]:
@@ -538,22 +585,27 @@ class RadioManager:
             try: channel = await bot.fetch_channel(channel_id)
             except: return
         guild_id = channel.guild.id
+        payload, key = await self._panel_payload(guild_id, initial=True)
+        view = RadioControlView(self)
         async for msg in channel.history(limit=50):
             if msg.author == bot.user and msg.components:
                 for row in msg.components:
                     for comp in row.children:
                         if hasattr(comp, "custom_id") and comp.custom_id == "radio_change":
-                            view = RadioControlView(self)
                             try:
-                                msg = await msg.edit(embed=self._build_embed(guild_id), view=view)
+                                msg = await msg.edit(**payload, view=view)
                             except discord.NotFound:
+                                payload, key = await self._panel_payload(guild_id, initial=True)
                                 continue
+                            self.banner_keys[guild_id] = key
+                            self.panel_state[guild_id] = payload["embed"].to_dict()
                             self.control_messages[guild_id] = msg
                             self.control_views[guild_id] = view
                             return
-        embed = self._build_embed(guild_id)
-        view = RadioControlView(self)
-        msg = await channel.send(embed=embed, view=view)
+        files = payload.pop("attachments", [])
+        msg = await channel.send(**payload, files=files, view=view)
+        self.banner_keys[guild_id] = key
+        self.panel_state[guild_id] = payload["embed"].to_dict()
         self.control_messages[guild_id] = msg
         self.control_views[guild_id] = view
 
@@ -573,12 +625,15 @@ class RadioManager:
                 msg = self.control_messages.get(guild_id)
                 if not msg:
                     return
-                embed = self._build_embed(guild_id)
-                if msg.embeds and msg.embeds[0].to_dict() == embed.to_dict():
+                payload, key = await self._panel_payload(guild_id)
+                state = payload["embed"].to_dict()
+                if self.panel_state.get(guild_id) == state and "attachments" not in payload:
                     continue
                 try:
                     try:
-                        self.control_messages[guild_id] = await msg.edit(embed=embed)
+                        self.control_messages[guild_id] = await msg.edit(**payload)
+                        self.panel_state[guild_id] = state
+                        self.banner_keys[guild_id] = key
                     except discord.NotFound:
                         await self._find_panel(self.bot, RADIO_TEXT_CHANNEL_ID)
                 except discord.HTTPException:
@@ -767,7 +822,7 @@ class RadioControlView(MusicControls):
         super().__init__(timeout=None)
         self.radio_manager = radio_manager
 
-    @ui.button(label="🔄 Сменить станцию", style=discord.ButtonStyle.primary, custom_id="radio_change")
+    @ui.button(label="Станция", emoji="📻", style=discord.ButtonStyle.primary, custom_id="radio_change", row=0)
     async def change_station(self, interaction: discord.Interaction, button: ui.Button):
         if not await _ensure_user_in_bot_voice(interaction, self.radio_manager): return
         vc = self.radio_manager.voice_clients.get(interaction.guild_id)
@@ -807,7 +862,7 @@ class RadioControlView(MusicControls):
         view.message = msg
         await interaction.followup.send("Запущено голосование в канале.", ephemeral=True)
 
-    @ui.button(label="🔊 Громкость", style=discord.ButtonStyle.secondary, custom_id="radio_volume")
+    @ui.button(label="Громкость", emoji="🔊", style=discord.ButtonStyle.secondary, custom_id="radio_volume", row=1)
     async def volume(self, interaction: discord.Interaction, button: ui.Button):
         if not await _ensure_user_in_bot_voice(interaction, self.radio_manager): return
         await interaction.response.send_modal(VolumeModal(self.radio_manager))

@@ -7,6 +7,7 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y \
     ca-certificates \
     ffmpeg \
+    fonts-dejavu-core \
     libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 

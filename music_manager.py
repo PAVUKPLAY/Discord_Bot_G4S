@@ -117,7 +117,7 @@ async def extract(service, target):
         sys.executable, "-X", "utf8", "-m", "yt_dlp", "--ignore-config", "--no-playlist",
         "--no-warnings", "--socket-timeout", "10", "--retries", "1",
         "--match-filter", "!is_live", "-f", formats, *options,
-        "--simulate", "--print", "%(.{title,url})j", "--", target,
+        "--simulate", "--print", "%(.{title,url,duration,thumbnail})j", "--", target,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     try:
@@ -139,7 +139,7 @@ async def extract(service, target):
     result = json.loads(output.decode("utf-8").splitlines()[0])
     if not result["url"].startswith("https://"):
         raise ValueError("Не удалось получить аудиопоток.")
-    return f"{result['title'][:140]} · {service}", result["url"]
+    return f"{result['title'][:140]} · {service}", result["url"], result.get("duration"), result.get("thumbnail")
 
 
 class MusicManager:
@@ -181,11 +181,13 @@ class MusicManager:
                 self.current[guild] = "Ищу запись…"
                 await radio.update_control_panel(guild)
                 try:
-                    title, url = await resolve(query)
+                    title, url, duration, thumbnail = await resolve(query)
                     vc = radio.voice_clients.get(guild)
                     if not vc or not vc.is_connected():
                         break
                     source = radio._create_source(url, guild)
+                    source.duration = duration
+                    source.thumbnail = thumbnail
                     radio.playback_ids.pop(guild, None)
                     vc.stop()
                     done = loop.create_future()
@@ -264,12 +266,12 @@ class AddTrack(ui.Modal, title="Добавить музыку"):
 
 class MusicControls(ui.View):
     @ui.button(label="Добавить трек", emoji="🎵", style=discord.ButtonStyle.success,
-               custom_id="music_add", row=1)
+               custom_id="music_add", row=0)
     async def add_track(self, interaction, button):
         if await self.in_voice(interaction):
             await interaction.response.send_modal(AddTrack(self))
 
-    @ui.button(label="Очередь", emoji="📋", custom_id="music_queue", row=1)
+    @ui.button(label="Очередь", emoji="📋", custom_id="music_queue", row=0)
     async def queue(self, interaction, button):
         music = self.radio_manager.music
         guild = interaction.guild_id
@@ -279,7 +281,7 @@ class MusicControls(ui.View):
         await interaction.response.send_message("\n".join(lines), ephemeral=True,
                                                 allowed_mentions=discord.AllowedMentions.none())
 
-    @ui.button(label="Пауза / Продолжить", emoji="⏯️", custom_id="music_pause", row=2)
+    @ui.button(label="Пауза / Пуск", emoji="⏯️", custom_id="music_pause", row=1)
     async def pause(self, interaction, button):
         if not await self.in_voice(interaction):
             return
@@ -294,7 +296,7 @@ class MusicControls(ui.View):
         await interaction.response.defer()
         await self.radio_manager.update_control_panel(guild)
 
-    @ui.button(label="Пропустить", emoji="⏭️", custom_id="music_skip", row=2)
+    @ui.button(label="Далее", emoji="⏭️", custom_id="music_skip", row=1)
     async def skip(self, interaction, button):
         if not await self.in_voice(interaction):
             return
