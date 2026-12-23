@@ -3,6 +3,7 @@ import io
 import logging
 import math
 from pathlib import Path
+from functools import lru_cache
 
 import discord
 from PIL import Image, ImageChops, ImageDraw, ImageFont, GifImagePlugin
@@ -13,6 +14,8 @@ LABELS = {
     "casino": "КАЗИНО",
     "activity": "АКТИВНОСТЬ ОТРЯДА",
     "monitor": "МОНИТОРИНГ ARMA",
+    "welcome": "ДОБРО ПОЖАЛОВАТЬ",
+    "application": "ЗАЯВКА В ОТРЯД",
 }
 ROUTE = [(190, 125), (221, 116), (232, 94), (250, 91), (259, 84),
          (275, 84), (282, 72), (301, 72), (301, 45)]
@@ -55,7 +58,8 @@ def animate(draw, name, t):
 
 
 def render(name):
-    index = list(LABELS).index(name)
+    artwork = {"welcome": "activity", "application": "events"}.get(name, name)
+    index = list(LABELS).index(artwork)
     with Image.open(Path(__file__).with_name("panels.jpg")) as sheet:
         base = sheet.crop((0, index * 180, 540, (index + 1) * 180))
     canvas = Image.new("RGB", (540, 220), "#101012")
@@ -91,7 +95,7 @@ def render(name):
     previous = None
     for i in range(120):
         frame = base.copy()
-        animate(ImageDraw.Draw(frame), name, i / 120)
+        animate(ImageDraw.Draw(frame), artwork, i / 120)
         bounds = ImageChops.difference(frame, previous).getbbox() if previous else frame.getbbox()
         if not i:
             bounds = (0, 0, 540, 220)
@@ -103,11 +107,20 @@ def render(name):
     return stream
 
 
-async def publish(channel, name, embed, view=None, message=None):
+@lru_cache(maxsize=2)
+def onboarding_art(name):
+    return render(name).getvalue()
+
+
+async def publish(channel, name, embed, view=None, message=None, *, content=None, allowed_mentions=None):
     version = 2 if name == "monitor" else 1
     filename = f"g4s-{name}-v{version}.gif"
     embed.colour = 0xDC1425
     payload = {"embed": embed}
+    if content is not None:
+        payload["content"] = content
+    if allowed_mentions is not None:
+        payload["allowed_mentions"] = allowed_mentions
     if view is not None:
         payload["view"] = view
     if message:
@@ -121,7 +134,10 @@ async def publish(channel, name, embed, view=None, message=None):
             except discord.NotFound:
                 message = None
     try:
-        data = await asyncio.to_thread(render, name)
+        if name in {"welcome", "application"}:
+            data = io.BytesIO(await asyncio.to_thread(onboarding_art, name))
+        else:
+            data = await asyncio.to_thread(render, name)
         embed.set_image(url="attachment://" + filename)
         if message:
             try:
