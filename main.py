@@ -3,6 +3,7 @@ from discord.ext import commands, tasks
 import logging
 import asyncio
 import re
+from clear_manager import clear
 import config # Импортируем config для доступа к GUILD_ID
 from config import DISCORD_TOKEN
 from arma_monitor import update_status
@@ -67,6 +68,7 @@ intents.moderation = True
 
 bot = commands.Bot(command_prefix='/', intents=intents)
 bot.remove_command('help')
+bot.tree.add_command(clear)
 
 monitor_message = None
 radio_manager = RadioManager()
