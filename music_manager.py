@@ -283,25 +283,10 @@ class MusicControls(ui.View):
 
     @ui.button(label="Пауза / Пуск", emoji="⏯️", custom_id="music_pause", row=1)
     async def pause(self, interaction, button):
-        if not await self.in_voice(interaction):
-            return
-        guild = interaction.guild_id
-        vc = self.radio_manager.voice_clients[guild]
-        if guild not in self.radio_manager.music.finished:
-            return await interaction.response.send_message("Сейчас нет активного трека.", ephemeral=True)
-        if vc.is_paused():
-            vc.resume()
-        else:
-            vc.pause()
-        await interaction.response.defer()
-        await self.radio_manager.update_control_panel(guild)
+        if await self.in_voice(interaction):
+            await self.radio_manager.request_action(interaction, "toggle")
 
     @ui.button(label="Далее", emoji="⏭️", custom_id="music_skip", row=1)
     async def skip(self, interaction, button):
-        if not await self.in_voice(interaction):
-            return
-        guild = interaction.guild_id
-        if guild not in self.radio_manager.music.finished:
-            return await interaction.response.send_message("Сейчас нет активного трека.", ephemeral=True)
-        self.radio_manager.voice_clients[guild].stop()
-        await interaction.response.defer()
+        if await self.in_voice(interaction):
+            await self.radio_manager.request_action(interaction, "skip")

@@ -3,7 +3,7 @@ import io
 import math
 from pathlib import Path
 
-from PIL import GifImagePlugin, Image, ImageDraw, ImageFont
+from PIL import GifImagePlugin, Image, ImageChops, ImageDraw, ImageFont
 
 
 def render_banner(title, moving):
@@ -41,27 +41,44 @@ def render_banner(title, moving):
         if not moving:
             break
     strip = palette.crop((14, 168, 445, 194))
-    cycles = max(1, round(length / 80))
+    count = min(length, 660) if moving else 1
+    cycles = max(1, round(count / 80))
+    # Rotate only the record label, keeping the tonearm and reflections fixed.
+    label = base.crop((194, 32, 284, 122))
+    circle = Image.new("1", label.size)
+    ImageDraw.Draw(circle).ellipse((3, 3, 86, 86), fill=1)
+    turns = max(1, round(count / 120))
     output = io.BytesIO()
     header, _ = GifImagePlugin.getheader(palette, info={"loop": 0, "optimize": False})
     output.writelines(header)
-    # Stream only the changing strip after the first frame to bound memory use.
-    for index in range(length if moving else 1):
+    previous = None
+    for index in range(count):
         frame = strip.copy()
-        window = mask.crop((index, 0, index + 385, 26))
+        position = round(index * length / count)
+        window = mask.crop((position, 0, position + 385, 26))
         frame.paste(246, (46, 1, 431, 27), window)
         frame.paste(242, (46, 0, 431, 26), window)
         draw = ImageDraw.Draw(frame)
         for bar in range(7):
-            phase = index * math.tau * cycles / length + bar * .8
+            phase = index * math.tau * cycles / count + bar * .8
             height = 3 + round(8 * abs(math.sin(phase)))
             x = bar * 5
             draw.rectangle((x, 13 - height, x + 2, 13 + height), fill=240)
-        if index == 0:
-            palette.paste(frame, (14, 168))
-            frame = palette
-        offset = (14, 168) if index else (0, 0)
-        output.writelines(GifImagePlugin.getdata(frame, offset=offset, duration=30, disposal=1))
+        if moving:
+            angle = -360 * index * turns / count
+            rotated = label.rotate(angle, resample=Image.Resampling.BILINEAR)
+            disc = rotated.quantize(palette=palette, dither=Image.Dither.NONE)
+            palette.paste(disc, (194, 32), circle)
+        palette.paste(frame, (14, 168))
+        region = (14, 32, 445, 194) if index else (0, 0, 480, 202)
+        current = palette.crop(region)
+        delta = current.copy()
+        if previous is not None:
+            unchanged = ImageChops.difference(current, previous).point([255] + [0] * 255, "1")
+            delta.paste(255, mask=unchanged)
+        previous = palette.crop((14, 32, 445, 194)) if not index else current
+        output.writelines(GifImagePlugin.getdata(delta, offset=region[:2],
+                                                 duration=30, disposal=1, transparency=255))
     output.write(b";")
     output.seek(0)
     return output

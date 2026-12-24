@@ -120,6 +120,48 @@ class RadioManager:
         self.panel_dirty = set()
         self.panel_state = {}
         self.banner_keys = {}
+        self.ballots = {}
+
+    async def request_action(self, interaction, action):
+        guild = interaction.guild_id
+        vc = self.voice_clients.get(guild)
+        if not vc or not vc.is_connected() or not interaction.user.voice or interaction.user.voice.channel != vc.channel:
+            return await interaction.response.send_message("Зайди в канал бота.", ephemeral=True)
+        if action == "toggle":
+            action = "resume" if vc.is_paused() else "pause"
+        vote = RadioChangeVoteView(self, interaction, vc.channel, action)
+        if not vote.valid():
+            return await interaction.response.send_message("Сейчас нет активного трека.", ephemeral=True)
+        previous = self.ballots.get(guild)
+        if previous and previous.valid() and not previous.is_finished():
+            return await interaction.response.send_message("В канале уже идёт голосование.", ephemeral=True)
+        if previous:
+            await previous.close_poll()
+        if vote.total_members <= 1:
+            if action == "station":
+                return await interaction.response.send_modal(ChangeStationModal(self))
+            await vote.execute()
+            return await interaction.response.defer()
+        self.ballots[guild] = vote
+        try:
+            await interaction.response.defer(ephemeral=True)
+            if action == "station":
+                casino = interaction.client.get_cog("Casino")
+                if casino and (await casino.store.get_inventory(interaction.user.id)).get("radio_skip", 0):
+                    if await casino.store.use_item(interaction.user.id, "radio_skip"):
+                        self.ballots.pop(guild, None)
+                        await interaction.followup.send("🎫 Пропуск использован. Выберите станцию.",
+                                                        view=OpenChangeModalView(self), ephemeral=True)
+                        return
+            mentions = " ".join(f"<@{uid}>" for uid in vote.listeners)
+            vote.message = await interaction.channel.send(
+                content=mentions if len(mentions) <= 2000 else None, embed=vote.embed(), view=vote,
+                allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
+            await interaction.followup.send("Голосование открыто.", ephemeral=True)
+        finally:
+            if not vote.message and self.ballots.get(guild) is vote:
+                self.ballots.pop(guild, None)
+
 
     async def _recover_voice(self, guild_id, vc):
         channel = vc.channel
@@ -651,85 +693,108 @@ class OpenChangeModalView(ui.View):
         self.stop()
 
 class RadioChangeVoteView(ui.View):
-    def __init__(self, radio_manager: RadioManager, original_interaction: discord.Interaction, voice_channel: discord.VoiceChannel):
+    labels = {"station": "сменить станцию", "pause": "поставить на паузу",
+              "resume": "продолжить воспроизведение", "skip": "пропустить трек"}
+
+    def __init__(self, manager, interaction, channel, action="station"):
         super().__init__(timeout=120)
-        self.radio_manager = radio_manager
-        self.original_interaction = original_interaction
-        self.voice_channel = voice_channel
-        self.votes_yes = set()
-        self.votes_no = set()
+        self.manager = manager
+        self.original = interaction
+        self.guild = interaction.guild_id
+        self.channel = channel
+        self.action = action
+        self.track = manager.music.finished.get(self.guild)
+        self.listeners = {member.id for member in channel.members if not member.bot}
+        self.total_members = len(self.listeners)
+        self.required = self.total_members // 2 + 1
+        self.votes = {}
         self.message = None
-        vc_members = [m for m in voice_channel.members if not m.bot]
-        self.total_members = len(vc_members)
-        self.required_votes = (self.total_members // 2) + 1
+        self.lock = asyncio.Lock()
+        self.deadline = time.monotonic() + 120
 
-    async def update_vote_embed(self):
-        if not self.message: return
-        embed = self.message.embeds[0]
-        remaining = self.total_members - len(self.votes_yes) - len(self.votes_no)
-        embed.clear_fields()
-        embed.add_field(name="✅ За", value=f"**{len(self.votes_yes)}**", inline=True)
-        embed.add_field(name="❌ Против", value=f"**{len(self.votes_no)}**", inline=True)
-        embed.add_field(name="🤷 Не голосовали", value=f"**{remaining}**", inline=True)
-        try: await self.message.edit(embed=embed, view=self)
-        except: pass
-
-    async def check_result(self, interaction: discord.Interaction) -> bool:
-        if len(self.votes_yes) >= self.required_votes:
-            self.stop()
-            if self.message:
-                try: await self.message.delete()
-                except: pass
-            try:
-                await self.original_interaction.followup.send("✅ Большинство проголосовало **ЗА**. Вы можете выбрать станцию.", view=OpenChangeModalView(self.radio_manager), ephemeral=True)
-            except: pass
+    def valid(self):
+        vc = self.manager.voice_clients.get(self.guild)
+        if not vc or not vc.is_connected() or vc.channel != self.channel:
+            return False
+        if self.action == "station":
             return True
-        remaining = self.total_members - len(self.votes_yes) - len(self.votes_no)
-        if len(self.votes_yes) + remaining < self.required_votes:
-            self.stop()
-            if self.message:
-                try: await self.message.delete()
-                except: pass
+        if not self.track or self.track.done() or self.manager.music.finished.get(self.guild) is not self.track:
+            return False
+        return vc.is_paused() if self.action == "resume" else vc.is_playing()
+
+    def embed(self):
+        embed = discord.Embed(title="Голосование G4S",
+                              description=f"{self.original.user.mention} предлагает **{self.labels[self.action]}**.\nНужно голосов за: **{self.required} из {self.total_members}**.",
+                              color=0xDC1425)
+        yes = sum(self.votes.values())
+        embed.add_field(name="За", value=str(yes))
+        embed.add_field(name="Против", value=str(len(self.votes) - yes))
+        embed.add_field(name="Не голосовали", value=str(self.total_members - len(self.votes)))
+        embed.set_footer(text="На голосование отведено 2 минуты")
+        return embed
+
+    async def execute(self):
+        if self.action == "station":
+            await self.original.followup.send("Смена одобрена. Выберите станцию.",
+                                              view=OpenChangeModalView(self.manager), ephemeral=True)
+            return
+        vc = self.manager.voice_clients[self.guild]
+        if self.action == "skip":
+            vc.stop()
+        elif self.action == "pause":
+            vc.pause()
+        else:
+            vc.resume()
+        await self.manager.update_control_panel(self.guild)
+
+    async def close_poll(self):
+        self.stop()
+        if self.manager.ballots.get(self.guild) is self:
+            self.manager.ballots.pop(self.guild)
+        if self.message:
             try:
-                await self.original_interaction.followup.send("❌ Участники проголосовали **ПРОТИВ**. Смена отменена.", ephemeral=True)
-            except: pass
-            return True
-        return False
+                await self.message.delete()
+            except discord.HTTPException:
+                pass
 
-    @ui.button(label="✋ Я за", style=discord.ButtonStyle.success, custom_id="radio_vote_yes")
-    async def vote_yes(self, interaction: discord.Interaction, button: ui.Button):
-        if not interaction.user.voice or interaction.user.voice.channel.id != self.voice_channel.id:
-            await interaction.response.send_message("❌ Вы должны быть в канале.", ephemeral=True)
-            return
-        if interaction.user.id in self.votes_yes:
-            await interaction.response.send_message("❌ Вы уже проголосовали ЗА.", ephemeral=True)
-            return
-        if interaction.user.id in self.votes_no: self.votes_no.remove(interaction.user.id)
-        self.votes_yes.add(interaction.user.id)
-        await interaction.response.send_message(f"✅ Ваш голос учтен!", ephemeral=True)
-        await self.update_vote_embed()
-        await self.check_result(interaction)
+    async def cast(self, interaction, choice):
+        user = interaction.user
+        if user.id not in self.listeners or not user.voice or user.voice.channel != self.channel:
+            return await interaction.response.send_message("Голосуют слушатели, которые были в канале при старте и находятся в нём сейчас.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with self.lock:
+            if self.is_finished() or time.monotonic() >= self.deadline or not self.valid():
+                await self.close_poll()
+                return await interaction.followup.send("Голосование уже неактуально.", ephemeral=True)
+            self.votes[user.id] = choice
+            yes = sum(self.votes.values())
+            if yes >= self.required or yes + self.total_members - len(self.votes) < self.required:
+                self.stop()
+                try:
+                    if yes >= self.required:
+                        await self.execute()
+                        result = "Решение принято."
+                    else:
+                        result = "Предложение отклонено."
+                finally:
+                    await self.close_poll()
+                await interaction.followup.send(result, ephemeral=True)
+            else:
+                await interaction.followup.send("Голос учтён.", ephemeral=True)
+                await interaction.message.edit(embed=self.embed())
 
-    @ui.button(label="❌ Я против", style=discord.ButtonStyle.danger, custom_id="radio_vote_no")
-    async def vote_no(self, interaction: discord.Interaction, button: ui.Button):
-        if not interaction.user.voice or interaction.user.voice.channel.id != self.voice_channel.id:
-            await interaction.response.send_message("❌ Вы должны быть в канале.", ephemeral=True)
-            return
-        if interaction.user.id in self.votes_no:
-            await interaction.response.send_message("❌ Вы уже проголосовали ПРОТИВ.", ephemeral=True)
-            return
-        if interaction.user.id in self.votes_yes: self.votes_yes.remove(interaction.user.id)
-        self.votes_no.add(interaction.user.id)
-        await interaction.response.send_message(f"❌ Ваш голос против учтен!", ephemeral=True)
-        await self.update_vote_embed()
-        await self.check_result(interaction)
+    @ui.button(label="Я за", style=discord.ButtonStyle.success, custom_id="radio_vote_yes")
+    async def vote_yes(self, interaction, button):
+        await self.cast(interaction, True)
+
+    @ui.button(label="Я против", style=discord.ButtonStyle.danger, custom_id="radio_vote_no")
+    async def vote_no(self, interaction, button):
+        await self.cast(interaction, False)
 
     async def on_timeout(self):
-        if self.message:
-            try: await self.message.delete()
-            except: pass
-        try: await self.original_interaction.followup.send("⏳ Время голосования истекло. Смена отменена.", ephemeral=True)
-        except: pass
+        async with self.lock:
+            await self.close_poll()
+
 
 class ChangeStationModal(ui.Modal, title="Смена радиостанции"):
     station = ui.TextInput(label="Название станции или URL", placeholder="Radio Record, Europa Plus или https://...", required=True, max_length=200)
@@ -825,42 +890,7 @@ class RadioControlView(MusicControls):
     @ui.button(label="Станция", emoji="📻", style=discord.ButtonStyle.secondary, custom_id="radio_change", row=0)
     async def change_station(self, interaction: discord.Interaction, button: ui.Button):
         if not await _ensure_user_in_bot_voice(interaction, self.radio_manager): return
-        vc = self.radio_manager.voice_clients.get(interaction.guild_id)
-        if not vc or not vc.is_connected(): return
-        vc_members = [m for m in vc.channel.members if not m.bot]
-        
-        if len(vc_members) <= 1:
-            await interaction.response.send_modal(ChangeStationModal(self.radio_manager))
-            return
-
-        # Сразу деферим, чтобы не было ошибки Unknown interaction
-        await interaction.response.defer(ephemeral=True)
-
-        # === ПРОВЕРКА НА ПРОПУСК ГОЛОСОВАНИЯ ===
-        casino_cog = interaction.client.get_cog("Casino")
-        if casino_cog:
-            inventory = await casino_cog.store.get_inventory(interaction.user.id)
-            if inventory.get("radio_skip", 0) > 0:
-                success = await casino_cog.store.use_item(interaction.user.id, "radio_skip")
-                if success:
-                    await interaction.followup.send("🎫 Вы использовали пропуск смены радио! Голосование пропущено.", ephemeral=True)
-                    await interaction.user.send("Выберите станцию:", view=OpenChangeModalView(self.radio_manager))
-                    return
-            
-        view = RadioChangeVoteView(self.radio_manager, interaction, vc.channel)
-        mentions = " ".join([m.mention for m in vc_members])
-        embed = discord.Embed(
-            title="🗳️ Голосование за смену радио",
-            description=f"Пользователь {interaction.user.mention} хочет сменить радиостанцию.\nДля смены нужно **больше 50%** голосов.\n\nГолосуйте кнопками ниже:",
-            color=discord.Color.blue()
-        )
-        embed.add_field(name="✅ За", value="**0**", inline=True)
-        embed.add_field(name="❌ Против", value="**0**", inline=True)
-        embed.add_field(name="🤷 Не голосовали", value=f"**{view.total_members}**", inline=True)
-        embed.set_footer(text="Code by PAVUK")
-        msg = await interaction.channel.send(content=mentions, embed=embed, view=view)
-        view.message = msg
-        await interaction.followup.send("Запущено голосование в канале.", ephemeral=True)
+        await self.radio_manager.request_action(interaction, "station")
 
     @ui.button(label="Громкость", emoji="🔊", style=discord.ButtonStyle.secondary, custom_id="radio_volume", row=1)
     async def volume(self, interaction: discord.Interaction, button: ui.Button):
