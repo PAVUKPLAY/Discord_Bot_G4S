@@ -1,4 +1,5 @@
 import discord
+from staff_tools import last_error
 from discord.ext import commands, tasks
 import logging
 import asyncio
@@ -55,6 +56,7 @@ root_logger.setLevel(logging.INFO)
 for h in root_logger.handlers[:]:
     root_logger.removeHandler(h)
 root_logger.addHandler(handler)
+root_logger.addHandler(last_error)
 
 logger = logging.getLogger("G4S")
 # =======================================================================
@@ -87,8 +89,14 @@ async def setup_hook():
         logger.exception(f"Ошибка загрузки модуля активности: {e}")
 
     # Слушатели и persistent views регистрируются один раз, до первого on_ready.
-    bot.add_listener(event_manager.on_reaction_add, 'on_reaction_add')
-    bot.add_listener(event_manager.on_reaction_remove, 'on_reaction_remove')
+    async def added(payload):
+        await event_manager.handle_reaction(bot, payload, True)
+
+    async def removed(payload):
+        await event_manager.handle_reaction(bot, payload, False)
+
+    bot.add_listener(added, "on_raw_reaction_add")
+    bot.add_listener(removed, "on_raw_reaction_remove")
     bot.add_view(RadioControlView(radio_manager))
     bot.add_view(event_manager.CreateEventView())
     bot.add_view(event_manager.DashboardView(radio_manager))
@@ -122,6 +130,12 @@ async def on_member_update(before, after):
 async def on_voice_state_update(member, before, after):
     await logging_manager.on_voice_state_update(member, before, after, bot)
 
+@bot.tree.command(name="reapply", description="История заявок и разрешение повторной подачи по ID пользователя")
+@discord.app_commands.guild_only()
+async def reapply(interaction: discord.Interaction, user: discord.User):
+    await welcome_manager.review_application(interaction, user)
+
+
 @bot.tree.command(name="help", description="Показать справку по боту")
 async def slash_help(interaction: discord.Interaction):
     embed = discord.Embed(
@@ -136,6 +150,12 @@ async def slash_help(interaction: discord.Interaction):
     embed.add_field(name="📈 Активность", value="Канал со статистикой онлайна и сообщений.", inline=False)
     embed.add_field(name="📋 Заявки в отряд", value="При вступлении вы получите роль Гость и приветствие.", inline=False)
     embed.add_field(name="📅 События", value="Модераторы могут создавать смежки через кнопку.", inline=False)
+    embed.add_field(name="Музыка", value="Войдите в канал бота. Добавляйте треки и снимайте свои заказы через «Очередь». Пауза, пуск и пропуск требуют большинства при нескольких слушателях.", inline=False)
+    embed.add_field(name="Состав", value="✅ — запись, ❌ — отказ. Если места заняты, первый в резерве займёт освободившееся место.", inline=False)
+    if interaction.permissions.manage_messages:
+        embed.add_field(name="Управление сообщениями", value="`/clear recent` — количество, `/clear time` — период, `/clear user` — автор, `/clear all` — весь канал. Очистка включает закреплённые сообщения.", inline=False)
+    if has_moderator_role(interaction.user):
+        embed.add_field(name="Командование", value="`/promo` — создать промокод. `/reapply` — история и разрешение повторной заявки. На панели управления доступны диагностика, настройки и перезапуск.", inline=False)
     embed.set_footer(text="G4S Командование • v1.0 | Code by PAVUK")
     await interaction.response.send_message(embed=embed, ephemeral=True)
 

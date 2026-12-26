@@ -1,3 +1,4 @@
+from staff_tools import audit
 import asyncio
 import random
 import sqlite3
@@ -74,6 +75,12 @@ class CasinoStore:
                 self._ensure_user(con, user_id)
                 return int(con.execute("SELECT balance FROM casino_users WHERE user_id=?", (user_id,)).fetchone()["balance"])
 
+    async def daily_amount(self, user_id):
+        async with self.lock:
+            with self._connect() as con:
+                row = con.execute("SELECT daily_boost FROM casino_users WHERE user_id=?", (user_id,)).fetchone()
+                return DAILY_REWARD + 100 * (row[0] or 0) if row else DAILY_REWARD
+
     async def daily(self, user_id: int):
         async with self.lock:
             with self._connect() as con:
@@ -133,6 +140,10 @@ class CasinoStore:
                     con.execute("INSERT INTO casino_inventory (user_id, item_id, amount) VALUES (?, ?, 1) ON CONFLICT(user_id, item_id) DO UPDATE SET amount = amount + 1", (user_id, item_id))
                 
                 con.execute("INSERT INTO casino_history(user_id, game, bet, delta, balance_after) VALUES (?, 'Покупка в магазине', 0, ?, ?)", (user_id, -price, balance - price))
+                if item_id == "daily_boost":
+                    boosts = con.execute("SELECT daily_boost FROM casino_users WHERE user_id=?", (user_id,)).fetchone()[0]
+                    reward = DAILY_REWARD + boosts * 100
+                    return True, f"Бустер куплен за {fmt(price)}. Бонус в день: {fmt(reward-100)} → {fmt(reward)} монет."
                 return True, f"✅ Вы успешно купили **{name}** за {fmt(price)} монет!"
 
     async def refund_custom_role(self, user_id: int):
@@ -229,6 +240,8 @@ class CreatePromoModal(ui.Modal, title="Создание промокода"):
             await interaction.response.defer(ephemeral=True)
             success, msg = await self.cog.store.create_promo(self.code_input.value, amount, uses, hours)
             await interaction.followup.send(msg, ephemeral=True)
+            if success:
+                await audit(interaction, f"Создан промокод • сумма {amount}, лимит {uses}, часов {hours}")
         except ValueError:
             await interaction.response.send_message("❌ Неверный формат ввода. Сумма и лимиты должны быть числами (больше или равны 0).", ephemeral=True)
 
@@ -460,6 +473,8 @@ class CasinoView(ui.View):
     async def shop(self, interaction: discord.Interaction, button: ui.Button):
         balance = await self.cog.store.balance(interaction.user.id)
         embed = discord.Embed(title="🛒 Магазин казино", description=f"Ваш баланс: **{fmt(balance)}** монет.\nВыберите товар в меню ниже:", color=discord.Color.gold())
+        amount = await self.cog.store.daily_amount(interaction.user.id)
+        embed.add_field(name="Ежедневный бонус", value=f"Сейчас **{fmt(amount)}** монет (+{fmt(amount-DAILY_REWARD)}). После покупки ещё одного бустера **{fmt(amount+100)}**. Бустеры суммируются навсегда.")
         embed.set_footer(text="Code by PAVUK")
         await interaction.response.send_message(embed=embed, view=ShopView(self.cog), ephemeral=True)
     @ui.button(label="🏆 Лидеры", style=discord.ButtonStyle.secondary, custom_id="casino_leaders", row=2)

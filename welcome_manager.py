@@ -1,3 +1,4 @@
+from staff_tools import audit
 import discord
 from discord import ui
 import logging
@@ -59,11 +60,12 @@ class ApplyModal(ui.Modal, title='Заявка в отряд G4S'):
 
     async def on_submit(self, interaction: discord.Interaction):
         user_key = str(interaction.user.id)
-        if user_key in applications or user_key in pending_submissions:
+        if user_key in pending_submissions or applications.get(user_key, {}).get("status") not in (None, "reopened"):
             await interaction.response.send_message("❌ Вы уже подали заявку.", ephemeral=True); return
         if FIGHTER_ROLE_ID and interaction.guild.get_role(FIGHTER_ROLE_ID) in interaction.user.roles:
             await interaction.response.send_message("✅ Вы уже боец.", ephemeral=True); return
 
+        previous = applications.get(user_key)
         pending_submissions.add(user_key)
         message = None
         try:
@@ -78,7 +80,7 @@ class ApplyModal(ui.Modal, title='Заявка в отряд G4S'):
                 return
 
             await interaction.response.defer(ephemeral=True)
-            app_id = f"{int(datetime.now().timestamp())}-{interaction.user.id}"
+            app_id = f"{interaction.id}-{interaction.user.id}"
             app = {
                 "id": app_id, "user_id": interaction.user.id, "user_name": interaction.user.display_name,
                 "nickname": self.nickname.value, "age": self.age.value,
@@ -96,6 +98,9 @@ class ApplyModal(ui.Modal, title='Заявка в отряд G4S'):
                                     view=ApplicationActions(app_id, interaction.user.id),
                                     allowed_mentions=discord.AllowedMentions.none())
             app["message_id"] = message.id
+            if previous:
+                app["history"] = [*previous.get("history", []),
+                                  {k: v for k, v in previous.items() if k != "history"}]
             applications[user_key] = app
             save_applications()
             try:
@@ -113,7 +118,10 @@ class ApplyModal(ui.Modal, title='Заявка в отряд G4S'):
                 await interaction.response.send_message("❌ Не удалось отправить заявку. Попробуйте позже.", ephemeral=True)
         except OSError:
             logger.exception("Не удалось сохранить заявку на диск.")
-            applications.pop(user_key, None)
+            if previous:
+                applications[user_key] = previous
+            else:
+                applications.pop(user_key, None)
             if message:
                 try: await message.delete()
                 except discord.HTTPException: logger.warning("Не удалось удалить заявку, которую не удалось сохранить.")
@@ -127,58 +135,116 @@ class ApplyModal(ui.Modal, title='Заявка в отряд G4S'):
 class ApplicationActions(ui.View):
     def __init__(self, app_id, user_id):
         super().__init__(timeout=None)
-        self.app_id = app_id
+        self.app_id = str(app_id)
         self.user_id = user_id
 
     @ui.button(label='✅ Принять', style=discord.ButtonStyle.green, custom_id='accept_app')
-    async def accept_button(self, interaction: discord.Interaction, button: ui.Button):
-        if not has_moderator_role(interaction.user):
-            await interaction.response.send_message("❌ Нет прав.", ephemeral=True); return
-        app = applications.get(str(self.user_id))
-        if not app or app["status"] != "pending":
-            await interaction.response.send_message("❌ Заявка обработана.", ephemeral=True); return
-
-        member = interaction.guild.get_member(self.user_id)
-        role = interaction.guild.get_role(FIGHTER_ROLE_ID)
-        if not member or not role:
-            await interaction.response.send_message("❌ Ошибка.", ephemeral=True); return
-
-        try:
-            await member.add_roles(role)
-        except discord.HTTPException:
-            logger.exception("Не удалось выдать роль участнику по заявке.")
-            await interaction.response.send_message("❌ Не удалось выдать роль. Проверьте права бота и попробуйте снова.", ephemeral=True)
-            return
-        current_nick = member.display_name
-        if not current_nick.startswith("[G4S]"):
-            new_nick = f"[G4S] {current_nick}"
-            if len(new_nick) > 32: new_nick = new_nick[:32]
-            try: await member.edit(nick=new_nick)
-            except discord.HTTPException: logger.warning("Роль выдана, но ник участника изменить не удалось.")
-
-        app["status"] = "accepted"
-        save_applications()
-        await interaction.message.delete()
-        await interaction.response.send_message(f"✅ Заявка принята!", ephemeral=True)
-        try: await member.send(f"🎉 Поздравляем! Ваша заявка в отряд **принята**!")
-        except: pass
+    async def accept_button(self, interaction, button):
+        await self.decide(interaction, True)
 
     @ui.button(label='❌ Отказать', style=discord.ButtonStyle.red, custom_id='reject_app')
-    async def reject_button(self, interaction: discord.Interaction, button: ui.Button):
-        if not has_moderator_role(interaction.user):
-            await interaction.response.send_message("❌ Нет прав.", ephemeral=True); return
-        app = applications.get(str(self.user_id))
-        if not app or app["status"] != "pending":
-            await interaction.response.send_message("❌ Заявка обработана.", ephemeral=True); return
+    async def reject_button(self, interaction, button):
+        await self.decide(interaction, False)
 
-        app["status"] = "rejected"
-        save_applications()
-        await interaction.message.delete()
-        await interaction.response.send_message("❌ Заявка отклонена.", ephemeral=True)
-        member = interaction.guild.get_member(self.user_id)
-        if member:
-            try: await member.send("😔 Ваша заявка отклонена.")
-            except: pass
+    async def decide(self, interaction, accept):
+        if not has_moderator_role(interaction.user):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        key = str(self.user_id)
+        app = applications.get(key)
+        if (not app or str(app["id"]) != self.app_id or app["status"] != "pending"
+                or app.get("message_id") != interaction.message.id or key in pending_submissions):
+            return await interaction.response.send_message("Заявка уже обрабатывается или закрыта.", ephemeral=True)
+        pending_submissions.add(key)
+        try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            member = interaction.guild.get_member(self.user_id)
+            if accept:
+                role = interaction.guild.get_role(FIGHTER_ROLE_ID)
+                if not member or not role:
+                    return await interaction.followup.send("Участник или роль бойца недоступны.", ephemeral=True)
+                try:
+                    await member.add_roles(role, reason=f"Заявка {self.app_id}, модератор {interaction.user.id}")
+                except discord.HTTPException:
+                    logger.exception("Ошибка выдачи роли")
+                    return await interaction.followup.send("Проверьте права на выдачу роли.", ephemeral=True)
+            applications[key] = dict(app, status="accepted" if accept else "rejected",
+                                     decided_by=interaction.user.id, decided_at=interaction.created_at.isoformat())
+            try:
+                save_applications()
+            except OSError:
+                applications[key] = app
+                logger.exception("Ошибка записи решения по заявке")
+                warning = "Роль выдана. " if accept else ""
+                return await interaction.followup.send(warning + "Решение не сохранено. Повторите после проверки диска.", ephemeral=True)
+            decision = "принята" if accept else "отклонена"
+            await audit(interaction, f"Заявка {self.app_id} {decision}, участник {self.user_id}")
+            if accept and not member.display_name.startswith("[G4S]"):
+                try:
+                    await member.edit(nick=f"[G4S] {member.display_name}"[:32])
+                except discord.HTTPException:
+                    logger.warning("Не удалось обновить ник бойца")
+            try:
+                await interaction.message.delete()
+            except discord.HTTPException:
+                logger.warning("Карточку закрытой заявки удалить не удалось")
+            await interaction.followup.send(f"Заявка {decision}.", ephemeral=True)
+            if member:
+                try:
+                    await member.send(f"Ваша заявка в G4S {decision}.")
+                except discord.HTTPException:
+                    logger.info("Личные сообщения недоступны для %s", self.user_id)
+        finally:
+            pending_submissions.discard(key)
+
+
+class ReapplyView(ui.View):
+    def __init__(self, user_id, app_id):
+        super().__init__(timeout=90)
+        self.key = str(user_id)
+        self.app_id = app_id
+
+    @ui.button(label="Разрешить повторную подачу", style=discord.ButtonStyle.primary)
+    async def allow(self, interaction, button):
+        if not has_moderator_role(interaction.user):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        app = applications.get(self.key)
+        if (not app or app["id"] != self.app_id or self.key in pending_submissions
+                or app["status"] not in ("accepted", "rejected")):
+            return await interaction.response.send_message("Решение уже изменилось.", ephemeral=True)
+        applications[self.key] = dict(app, previous_status=app["status"], status="reopened", reopened_by=interaction.user.id,
+                                      reopened_at=interaction.created_at.isoformat())
+        try:
+            save_applications()
+        except OSError:
+            applications[self.key] = app
+            return await interaction.response.send_message("Не удалось сохранить разрешение.", ephemeral=True)
+        self.stop()
+        await interaction.response.edit_message(content="Повторная подача разрешена. Действующим бойцам заявка недоступна.", view=None)
+        await audit(interaction, f"Повторная подача разрешена для {self.key}, заявка {self.app_id}")
+
+
+async def review_application(interaction, user):
+    if not has_moderator_role(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    app = applications.get(str(user.id))
+    if not app:
+        return await interaction.response.send_message("Заявок пока нет.", ephemeral=True)
+    labels = {"pending": "на рассмотрении", "accepted": "принята", "rejected": "отклонена",
+              "reopened": "повторная подача разрешена"}
+    lines = []
+    for item in [*app.get("history", []), app][-10:]:
+        line = f"{item['id']} • {labels.get(item.get('previous_status', item['status']), item['status'])}"
+        if item.get("decided_by"):
+            line += f" • решение <@{item['decided_by']}>"
+        if item.get("reopened_by"):
+            line += f" • разрешил повтор <@{item['reopened_by']}>"
+        lines.append(line)
+    view = ReapplyView(user.id, app["id"]) if app["status"] in ("accepted", "rejected") else None
+    if app["status"] == "reopened":
+        lines.append("Повторная подача разрешена.")
+    await interaction.response.send_message("\n".join(lines)[:1999], view=view, ephemeral=True,
+                                            allowed_mentions=discord.AllowedMentions.none())
+
 
 class ApplyButton(ui.View):
     def __init__(self):
@@ -188,7 +254,7 @@ class ApplyButton(ui.View):
     async def apply_button(self, interaction: discord.Interaction, button: ui.Button):
         if FIGHTER_ROLE_ID and interaction.guild.get_role(FIGHTER_ROLE_ID) in interaction.user.roles:
             await interaction.response.send_message("✅ Вы уже боец.", ephemeral=True); return
-        if str(interaction.user.id) in applications:
+        if applications.get(str(interaction.user.id), {}).get("status") not in (None, "reopened"):
             await interaction.response.send_message("❌ Вы уже подали заявку.", ephemeral=True); return
         await interaction.response.send_modal(ApplyModal())
 

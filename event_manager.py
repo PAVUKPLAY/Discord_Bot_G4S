@@ -1,3 +1,4 @@
+from staff_tools import audit, show_status
 import discord
 from panel_art import publish
 from discord import ui
@@ -33,7 +34,7 @@ def load_events():
                 if not isinstance(ev, dict):
                     logger.warning(f"Пропускаю повреждённое мероприятие {eid}.")
                     continue
-                ev['participants'] = set(ev.get('participants', []))
+                ev['participants'] = list(dict.fromkeys(ev.get('participants', [])))
                 ev['non_participants'] = set(ev.get('non_participants', []))
                 try:
                     dt = datetime.fromisoformat(ev['datetime'])
@@ -70,6 +71,26 @@ def save_events(events):
 
 events = load_events()
 
+def roster(event):
+    players = event["participants"]
+    limit = event.get("capacity") or len(players)
+    return players[:limit], players[limit:]
+
+
+async def refresh_event(bot, event_id):
+    event = events.get(event_id)
+    if not event:
+        return False
+    try:
+        channel = bot.get_channel(event["channel_id"]) or await bot.fetch_channel(event["channel_id"])
+        message = await channel.fetch_message(event["message_id"])
+        await update_event_embed(message, event_id)
+        return True
+    except (discord.HTTPException, AttributeError):
+        logger.exception("Не обновлена карточка %s", event_id)
+        return False
+
+
 async def update_event_embed(message, event_id):
     event = events.get(event_id)
     if not event: return
@@ -84,65 +105,99 @@ async def update_event_embed(message, event_id):
         color = discord.Color.gold()
         description = f"**Дата:** {event['date']}\n**Время:** {event['time']} (МСК)\n\n**Ставьте реакции:**\n✅ – буду участвовать\n❌ – не смогу"
 
+    if event.get("capacity") and not is_cancelled:
+        description += f"\nМест: **{event['capacity']}**. Резерв по порядку записи."
     embed = discord.Embed(title=title, description=description, color=color)
 
     guild = message.guild
-    participants = [guild.get_member(uid).display_name for uid in event['participants'] if guild.get_member(uid)]
-    non_participants = [guild.get_member(uid).display_name for uid in event['non_participants'] if guild.get_member(uid)]
+    players, reserves = roster(event)
+    def field(label, users):
+        names = []
+        for uid in users:
+            member = guild.get_member(uid)
+            names.append(discord.utils.escape_markdown(member.display_name) if member else f"<@{uid}>")
+        value = "\n".join(names) or "Пока никого"
+        if len(value) > 1024:
+            value = value[:1000] + "…"
+        embed.add_field(name=f"{label} ({len(users)})", value=value, inline=True)
 
-    embed.add_field(name=f"✅ Участники ({len(participants)})", value="\n".join(participants) if participants else "Пока никого", inline=True)
-    embed.add_field(name=f"❌ Не смогут ({len(non_participants)})", value="\n".join(non_participants) if non_participants else "Пока никого", inline=True)
+    field("✅ Основной состав", players)
+    if event.get("capacity"):
+        field("🕒 Резерв", reserves)
+    field("❌ Не смогут", event["non_participants"])
     embed.set_footer(text=f"G4S Командование • ID: {event_id} | Code by PAVUK")
     await message.edit(embed=embed)
+    if is_cancelled:
+        try:
+            await message.clear_reactions()
+        except discord.HTTPException:
+            logger.warning("Не удалось убрать реакции с отменённой карточки %s", event_id)
 
 async def cancel_event(bot, event_id):
     event = events.get(event_id)
-    if not event: return
+    if not event or event.get("is_cancelled"):
+        return "Мероприятие уже закрыто."
     event['is_cancelled'] = True
-    save_events(events)
+    try:
+        save_events(events)
+    except OSError:
+        event['is_cancelled'] = False
+        return "Отмена не сохранена. Проверьте диск."
+    result = ["Мероприятие отменено."]
 
     channel = bot.get_channel(ANNOUNCE_CHANNEL_ID)
     if channel:
         embed = discord.Embed(title="❌ Мероприятие отменено", description=f"Мероприятие **{event['title']}** на {event['date']} в {event['time']} было отменено.", color=discord.Color.red())
         embed.set_footer(text="Code by PAVUK")
-        await channel.send(embed=embed)
+        try:
+            await channel.send(embed=embed)
+        except discord.HTTPException:
+            logger.exception("Не отправлено объявление об отмене")
+            result.append("Объявление недоступно.")
 
-    try:
-        ev_channel = bot.get_channel(event['channel_id'])
-        msg = await ev_channel.fetch_message(event['message_id'])
-        await update_event_embed(msg, event_id)
-        await msg.clear_reactions()
-    except Exception: pass
+    if not await refresh_event(bot, event_id):
+        result.append("Карточка недоступна.")
+    return " ".join(result)
+
 
 async def reschedule_event(bot, event_id, new_date, new_time):
     event = events.get(event_id)
-    if not event: return
-    
-    event['date'] = new_date
-    event['time'] = new_time
-    event_dt = datetime.strptime(f"{new_date} {new_time}", "%d.%m.%Y %H:%M").replace(tzinfo=MSK)
-    event['datetime'] = event_dt.isoformat()
-    event['reminded_24h'] = False
-    event['reminded_1h'] = False
-    event['reminded_start'] = False
-    save_events(events)
-
-    channel = bot.get_channel(ANNOUNCE_CHANNEL_ID)
-    if channel:
-        embed = discord.Embed(title="🔄 Мероприятие перенесено", description=f"Мероприятие **{event['title']}** перенесено на **{new_date}** в **{new_time}** (МСК).", color=discord.Color.orange())
-        embed.set_footer(text="Code by PAVUK")
-        await channel.send(embed=embed)
-
+    if not event or event.get("is_cancelled"):
+        return "Мероприятие уже закрыто."
+    dt = datetime.strptime(f"{new_date} {new_time}", "%d.%m.%Y %H:%M").replace(tzinfo=MSK)
+    if dt <= datetime.now(MSK):
+        return "Выберите будущее время по МСК."
+    previous = event.copy()
+    event.update(date=new_date, time=new_time, datetime=dt.isoformat(),
+                 reminded_24h=False, reminded_1h=False, reminded_start=False, needs_update=True)
     try:
-        ev_channel = bot.get_channel(event['channel_id'])
-        msg = await ev_channel.fetch_message(event['message_id'])
-        await update_event_embed(msg, event_id)
-    except Exception: pass
+        save_events(events)
+    except OSError:
+        event.clear()
+        event.update(previous)
+        return "Не удалось записать дату на диск. Перенос отменён."
+    result = [f"Дата сохранена: {new_date} в {new_time} МСК."]
+    if await refresh_event(bot, event_id):
+        event.pop("needs_update", None)
+        result.append("Карточка обновлена.")
+    else:
+        result.append("Карточка недоступна. Бот повторит попытку через 30 секунд.")
+    try:
+        channel = bot.get_channel(ANNOUNCE_CHANNEL_ID) or await bot.fetch_channel(ANNOUNCE_CHANNEL_ID)
+        await channel.send(embed=discord.Embed(title="Мероприятие перенесено",
+                           description=f"**{event['title']}** • {new_date} в {new_time} МСК", color=discord.Color.orange()))
+    except discord.HTTPException:
+        logger.exception("Не отправлено сообщение о переносе %s", event_id)
+        result.append("Объявление о переносе отправить не удалось.")
+    return " ".join(result)
+
 
 class CreateEventModal(ui.Modal, title='Создание смежки'):
-    title_input = ui.TextInput(label='Название смежки', default='Отрядная смежка')
+    title_input = ui.TextInput(max_length=100, label='Название смежки', default='Отрядная смежка')
     date_input = ui.TextInput(label='Дата (ДД.ММ.ГГГГ)', placeholder='25.12.2025')
     time_input = ui.TextInput(label='Время (ЧЧ:ММ) по МСК', placeholder='19:00')
+
+    capacity_input = ui.TextInput(label="Мест в составе (пусто — без лимита)", required=False, max_length=3)
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
@@ -152,6 +207,8 @@ class CreateEventModal(ui.Modal, title='Создание смежки'):
             return
 
         try:
+            if not has_moderator_role(interaction.user):
+                return await interaction.followup.send("Нет прав.", ephemeral=True)
             if not ANNOUNCE_CHANNEL_ID:
                 await interaction.followup.send('❌ Канал не настроен.', ephemeral=True); return
             if not re.match(r'^\d{2}\.\d{2}\.\d{4}$', self.date_input.value):
@@ -168,10 +225,14 @@ class CreateEventModal(ui.Modal, title='Создание смежки'):
                 await interaction.followup.send('❌ Канал не найден.', ephemeral=True)
                 return
 
+            raw = self.capacity_input.value.strip()
+            if raw and (not raw.isascii() or not raw.isdigit() or int(raw) < 1):
+                return await interaction.followup.send("Укажите от 1 до 999 мест или оставьте поле пустым.", ephemeral=True)
+            capacity = int(raw) if raw else 0
             event_id = str(interaction.id)
             event = {
                 'title': self.title_input.value, 'date': self.date_input.value, 'time': self.time_input.value,
-                'datetime': event_datetime.isoformat(), 'participants': set(), 'non_participants': set(),
+                'datetime': event_datetime.isoformat(), 'participants': [], 'capacity': capacity, 'non_participants': set(),
                 'message_id': None, 'channel_id': ANNOUNCE_CHANNEL_ID,
                 'reminded_24h': False, 'reminded_1h': False, 'reminded_start': False, 'is_cancelled': False
             }
@@ -181,6 +242,8 @@ class CreateEventModal(ui.Modal, title='Создание смежки'):
             embed.add_field(name="❌ Не смогут", value="Пока никого", inline=True)
             embed.set_footer(text=f"G4S Командование • ID: {event_id} | Code by PAVUK")
 
+            if capacity:
+                embed.description += f"\nМест: **{capacity}**. Остальные попадают в резерв по порядку записи."
             content = "@everyone" if PING_EVERYONE else None
             msg = await channel.send(content=content, embed=embed)
             event['message_id'] = msg.id
@@ -194,6 +257,7 @@ class CreateEventModal(ui.Modal, title='Создание смежки'):
                 except discord.HTTPException:
                     logger.exception("Не удалось удалить несохранённое объявление %s.", msg.id)
                 raise
+            await audit(interaction, f'Создано мероприятие {event_id}, лимит {capacity or 0}')
             try:
                 await msg.add_reaction('✅')
                 await msg.add_reaction('❌')
@@ -230,24 +294,32 @@ class RescheduleEventModal(ui.Modal, title='Перенос мероприяти�
         except ValueError:
             await interaction.response.send_message('❌ Некорректная дата.', ephemeral=True); return
 
+        if not has_moderator_role(interaction.user):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
         await interaction.response.defer(ephemeral=True)
-        await reschedule_event(interaction.client, self.event_id, self.date_input.value, self.time_input.value)
-        await interaction.followup.send(f"✅ Мероприятие перенесено.", ephemeral=True)
+        result = await reschedule_event(interaction.client, self.event_id, self.date_input.value, self.time_input.value)
+        await interaction.followup.send(result, ephemeral=True)
+        await audit(interaction, f"Перенос {self.event_id} • {result}")
 
 class EventCancelSelect(ui.Select):
     def __init__(self, active_events):
         options = [discord.SelectOption(label=ev['title'], description=f"{ev['date']} {ev['time']}", value=eid) for eid, ev in active_events.items()]
         super().__init__(placeholder="Выберите для отмены...", options=options[:25])
     async def callback(self, interaction: discord.Interaction):
+        if not has_moderator_role(interaction.user):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
         await interaction.response.defer(ephemeral=True)
-        await cancel_event(interaction.client, self.values[0])
-        await interaction.followup.send(f"✅ Отменено.", ephemeral=True)
+        result = await cancel_event(interaction.client, self.values[0])
+        await audit(interaction, f"Отмена мероприятия {self.values[0]} • {result}")
+        await interaction.followup.send(result, ephemeral=True)
 
 class EventRescheduleSelect(ui.Select):
     def __init__(self, active_events):
         options = [discord.SelectOption(label=ev['title'], description=f"{ev['date']} {ev['time']}", value=eid) for eid, ev in active_events.items()]
         super().__init__(placeholder="Выберите для переноса...", options=options[:25])
     async def callback(self, interaction: discord.Interaction):
+        if not has_moderator_role(interaction.user):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
         await interaction.response.send_modal(RescheduleEventModal(self.values[0]))
 
 class CreateEventView(ui.View):
@@ -369,6 +441,12 @@ async def reminder_task(bot):
         now = datetime.now(MSK)
         for eid, event in list(events.items()):
             if event.get('is_cancelled', False): continue
+            if event.get("needs_update") and await refresh_event(bot, eid):
+                event.pop("needs_update", None)
+                try:
+                    save_events(events)
+                except OSError:
+                    logger.exception("Не удалось записать результат обновления %s", eid)
             try: event_dt = datetime.fromisoformat(event['datetime'])
             except: continue
             delta = (event_dt - now).total_seconds()
@@ -398,40 +476,47 @@ async def reminder_task(bot):
                 
         await asyncio.sleep(30)
 
-async def on_reaction_add(reaction, user):
-    if user.bot: return
-    event_id = None
-    for eid, ev in events.items():
-        if ev['message_id'] == reaction.message.id: event_id = eid; break
-    if not event_id or str(reaction.emoji) not in ('✅', '❌'): return
-    event = events[event_id]
-    if event.get('is_cancelled', False):
-        try: await reaction.remove(user)
-        except: pass
+async def handle_reaction(bot, payload, added):
+    emoji = str(payload.emoji)
+    if emoji not in ("✅", "❌") or payload.user_id == bot.user.id:
         return
-    if str(reaction.emoji) == '✅':
-        if user.id in event['non_participants']: event['non_participants'].remove(user.id)
-        event['participants'].add(user.id)
+    eid = next((key for key, ev in events.items() if ev["message_id"] == payload.message_id), None)
+    if not eid:
+        return
+    event = events[eid]
+    if event.get("is_cancelled"):
+        return
+    uid = payload.user_id
+    guild = bot.get_guild(payload.guild_id)
+    member = getattr(payload, "member", None) or (guild.get_member(uid) if guild else None)
+    if member and member.bot:
+        return
+    previous = list(event["participants"])
+    declined = event["non_participants"].copy()
+    if emoji == "✅":
+        if added:
+            event["non_participants"].discard(uid)
+            if uid not in event["participants"]:
+                event["participants"].append(uid)
+        elif uid in event["participants"]:
+            event["participants"].remove(uid)
+    elif added:
+        if uid in event["participants"]:
+            event["participants"].remove(uid)
+        event["non_participants"].add(uid)
     else:
-        if user.id in event['participants']: event['participants'].remove(user.id)
-        event['non_participants'].add(user.id)
-    save_events(events)
-    await update_event_embed(reaction.message, event_id)
+        event["non_participants"].discard(uid)
+    if previous == event["participants"] and declined == event["non_participants"]:
+        return
+    try:
+        save_events(events)
+    except OSError:
+        event.update(participants=previous, non_participants=declined)
+        raise
+    if not await refresh_event(bot, eid):
+        event["needs_update"] = True
+        save_events(events)
 
-async def on_reaction_remove(reaction, user):
-    if user.bot: return
-    event_id = None
-    for eid, ev in events.items():
-        if ev['message_id'] == reaction.message.id: event_id = eid; break
-    if not event_id: return
-    event = events[event_id]
-    if event.get('is_cancelled', False): return
-    if str(reaction.emoji) == '✅':
-        if user.id in event['participants']: event['participants'].remove(user.id)
-    elif str(reaction.emoji) == '❌':
-        if user.id in event['non_participants']: event['non_participants'].remove(user.id)
-    save_events(events)
-    await update_event_embed(reaction.message, event_id)
 
 async def sync_events(bot):
     for eid, event in list(events.items()):
@@ -440,15 +525,19 @@ async def sync_events(bot):
         try:
             msg = await channel.fetch_message(event['message_id'])
             await update_event_embed(msg, eid)
-        except Exception: pass
+        except discord.HTTPException:
+            logger.exception("Ошибка синхронизации события %s", eid)
 
 class RestartConfirmModal(ui.Modal, title='Подтверждение перезапуска'):
     confirm = ui.TextInput(label='Введите "ДА" для подтверждения', min_length=2, max_length=2)
     async def on_submit(self, interaction: discord.Interaction):
+        if not has_moderator_role(interaction.user):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
         if self.confirm.value.upper() == 'ДА':
             await interaction.response.send_message("🔄 Перезапуск...", ephemeral=True)
             save_events(events)
             import sys
+            await audit(interaction, "Перезапуск бота")
             await interaction.client.close()
             sys.exit(0)
         else:
@@ -462,6 +551,9 @@ class DashboardView(ui.View):
 
     def update_buttons(self):
         self.clear_items()
+        status_button = ui.Button(label="Состояние бота", custom_id="g4s_health", style=discord.ButtonStyle.secondary)
+        status_button.callback = self.health_callback
+        self.add_item(status_button)
         features = {
             "ai_enabled": ("🤖 AI-чат", discord.ButtonStyle.green, discord.ButtonStyle.red),
             "monitor_enabled": ("🛡️ Мониторинг", discord.ButtonStyle.green, discord.ButtonStyle.red),
@@ -477,12 +569,17 @@ class DashboardView(ui.View):
         restart_button.callback = self.restart_callback
         self.add_item(restart_button)
 
+    async def health_callback(self, interaction):
+        await show_status(interaction, self.radio_manager)
+
     def make_callback(self, feature):
         async def callback(interaction: discord.Interaction):
             if not has_moderator_role(interaction.user):
                 await interaction.response.send_message("❌ Нет прав.", ephemeral=True); return
             new_status = not get_status(feature, True)
+            await interaction.response.defer()
             set_status(feature, new_status)
+            await audit(interaction, f"{feature} = {new_status}")
             if feature == "radio_enabled":
                 if not new_status and self.radio_manager:
                     await self.radio_manager.disconnect_voice(interaction.guild_id)
@@ -491,7 +588,7 @@ class DashboardView(ui.View):
             self.update_buttons()
             embed = discord.Embed(title="📋 Панель управления", description="Управление функциями.", color=discord.Color.blue())
             embed.set_footer(text="G4S Командование | Code by PAVUK")
-            await interaction.response.edit_message(embed=embed, view=self)
+            await interaction.edit_original_response(embed=embed, view=self)
         return callback
 
     async def restart_callback(self, interaction: discord.Interaction):

@@ -1,4 +1,6 @@
 import asyncio
+from dataclasses import dataclass
+from utils import has_moderator_role
 import json
 import logging
 import re
@@ -142,6 +144,39 @@ async def extract(service, target):
     return f"{result['title'][:140]} · {service}", result["url"], result.get("duration"), result.get("thumbnail")
 
 
+@dataclass(frozen=True, eq=False)
+class Request:
+    query: str
+    owner: int | None
+
+
+class QueueRemoval(ui.Select):
+    def __init__(self, guild, music, user, start=0):
+        self.guild_id = guild
+        self.music = music
+        self.owner = user.id
+        self.snapshot = list(music.queues[guild])
+        options = [discord.SelectOption(label=f"{i}. {item.query}"[:100], value=str(i))
+                   for i, item in enumerate(self.snapshot, 1)
+                   if item.owner == user.id or has_moderator_role(user)][start:start+25]
+        super().__init__(placeholder="Снять заказ по номеру" if not start else "Остальные заказы", options=options)
+
+    async def callback(self, interaction):
+        if interaction.user.id != self.owner or interaction.guild_id != self.guild_id:
+            return await interaction.response.send_message("Откройте свою очередь.", ephemeral=True)
+        request = self.snapshot[int(self.values[0]) - 1]
+        if request.owner != interaction.user.id and not has_moderator_role(interaction.user):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        queue = self.music.queues.get(self.guild_id)
+        if queue and request in queue:
+            queue.remove(request)
+            result = "Заказ снят."
+        else:
+            result = "Запись уже запущена или снята."
+        await interaction.response.edit_message(content=result, view=None)
+        await self.music.radio.update_control_panel(self.guild_id)
+
+
 class MusicManager:
     def __init__(self, radio):
         self.radio = radio
@@ -150,6 +185,7 @@ class MusicManager:
         self.current = {}
         self.finished = {}
         self.active_query = {}
+        self.last_error = {}
 
     def cancel(self, guild):
         task = self.tasks.pop(guild, None)
@@ -160,11 +196,11 @@ class MusicManager:
         self.finished.pop(guild, None)
         self.active_query.pop(guild, None)
 
-    def add(self, guild, query):
+    def add(self, guild, query, owner=None):
         identify(query)
         if len(self.queues[guild]) >= 30:
             raise ValueError("В очереди уже 30 треков.")
-        self.queues[guild].append(query)
+        self.queues[guild].append(Request(query, owner))
         if guild not in self.tasks:
             retry = self.radio.retry_tasks.pop(guild, None)
             if retry:
@@ -176,8 +212,9 @@ class MusicManager:
         loop = asyncio.get_running_loop()
         try:
             while self.queues[guild]:
-                query = self.queues[guild].popleft()
-                self.active_query[guild] = query
+                request = self.queues[guild].popleft()
+                query = request.query
+                self.active_query[guild] = request
                 self.current[guild] = "Ищу запись…"
                 await radio.update_control_panel(guild)
                 try:
@@ -207,9 +244,11 @@ class MusicManager:
                     if error:
                         raise error
                 except ValueError as error:
+                    self.last_error[guild] = str(error)[:160]
                     log.warning("Трек пропущен: %s", error)
                     await radio._notify("⚠️ " + str(error))
                 except Exception as error:
+                    self.last_error[guild] = type(error).__name__
                     log.warning("Трек пропущен: %s", type(error).__name__, exc_info=True)
                     await radio._notify("⚠️ Трек недоступен. Попробуйте указать исполнителя и название.")
                 finally:
@@ -257,7 +296,7 @@ class AddTrack(ui.Modal, title="Добавить музыку"):
         if not query:
             return await interaction.response.send_message("Введи название.", ephemeral=True)
         try:
-            self.panel.radio_manager.music.add(interaction.guild_id, query)
+            self.panel.radio_manager.music.add(interaction.guild_id, query, interaction.user.id)
         except ValueError as error:
             return await interaction.response.send_message(str(error), ephemeral=True)
         await interaction.response.send_message("Добавлено в очередь.", ephemeral=True)
@@ -275,10 +314,25 @@ class MusicControls(ui.View):
     async def queue(self, interaction, button):
         music = self.radio_manager.music
         guild = interaction.guild_id
-        lines = [music.current.get(guild, "Радио")]
-        for i, query in enumerate(music.queues[guild], 1):
-            lines.append(f"{i}. {discord.utils.escape_markdown(query)[:52]}")
-        await interaction.response.send_message("\n".join(lines), ephemeral=True,
+        current = music.current.get(guild, "Радио")
+        active = music.active_query.get(guild)
+        if active and active.owner:
+            current += f" · <@{active.owner}>"
+        lines = [current[:180]]
+        for i, item in enumerate(music.queues[guild], 1):
+            label = "Трек по ссылке" if "://" in item.query else discord.utils.escape_markdown(item.query)[:26]
+            author = f"<@{item.owner}>" if item.owner else "—"
+            lines.append(f"{i}. {label} · {author}")
+        view = ui.View(timeout=120)
+        if music.queues[guild]:
+            removal = QueueRemoval(guild, music, interaction.user)
+            if removal.options:
+                view.add_item(removal)
+                if len(removal.options) == 25 and len(music.queues[guild]) > 25:
+                    tail = QueueRemoval(guild, music, interaction.user, start=25)
+                    if tail.options:
+                        view.add_item(tail)
+        await interaction.response.send_message("\n".join(lines)[:1999], ephemeral=True, view=view if view.children else None,
                                                 allowed_mentions=discord.AllowedMentions.none())
 
     @ui.button(label="Пауза / Пуск", emoji="⏯️", custom_id="music_pause", row=1)

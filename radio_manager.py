@@ -1,4 +1,5 @@
 import discord
+from public_radio import RadioPipe, checked_url
 import aiohttp
 import asyncio
 import logging
@@ -58,6 +59,11 @@ class CheckedAudio(PCMVolumeTransformer):
         self.audible = False
         self.frames = 0
 
+    def cleanup(self):
+        if getattr(self, "stream", None):
+            self.stream.close()
+        super().cleanup()
+
     def read(self):
         pcm = super().read()
         if not pcm:
@@ -74,12 +80,16 @@ class CheckedAudio(PCMVolumeTransformer):
         return pcm
 
 def _classify_url(url: str):
-    try: parsed = urlparse(url)
-    except Exception: return False
+    try:
+        checked_url(url)
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return False
     if not parsed.scheme or not parsed.netloc: return False
     path = (parsed.path or "").lower()
     if any(path.endswith(ext) for ext in AUDIO_EXTENSIONS): return True
-    if parsed.port and parsed.port in (8000, 8001, 8080, 8443, 9000): return True
+    if port in (8000, 8001, 8080, 8443, 9000): return True
     if any(kw in path for kw in STREAM_KEYWORDS): return True
     if path in ("", "/", "/index.html", "/index.htm", "/index.php"): return False
     return None
@@ -372,7 +382,19 @@ class RadioManager:
         except: pass
 
     def _start_playback(self, vc, guild_id, name, url):
-        source = self._create_source(url, guild_id)
+        stream = RadioPipe(url)
+        try:
+            raw = FFmpegPCMAudio(
+                stream, pipe=True,
+                before_options=("-loglevel error -protocol_whitelist pipe,fd "
+                                "-format_whitelist aac,mp3,ogg,flac,wav,mov,matroska,asf,mpegts,ac3"),
+                options="-vn",
+            )
+            source = CheckedAudio(raw, volume=self._get_volume(guild_id))
+            source.stream = stream
+        except Exception:
+            stream.close()
+            raise
         playback_id = object()
         started_at = time.monotonic()
         self.playback_ids[guild_id] = playback_id
@@ -474,6 +496,10 @@ class RadioManager:
     async def play_url(self, guild_id: int, url: str, name: str, notify_channel_id: int = None) -> bool:
         vc = self.voice_clients.get(guild_id)
         if not vc or not vc.is_connected(): return False
+        try:
+            checked_url(url)
+        except ValueError:
+            return False
         retry_task = self.retry_tasks.pop(guild_id, None)
         if retry_task and not retry_task.done():
             retry_task.cancel()
@@ -593,7 +619,7 @@ class RadioManager:
         embed.add_field(name="Слушатели", value=str(listeners))
         embed.add_field(name="В очереди", value=str(len(queue)))
         if queue:
-            upcoming = "Трек по ссылке" if "://" in queue[0] else queue[0]
+            upcoming = "Трек по ссылке" if "://" in queue[0].query else queue[0].query
             embed.set_footer(text="Далее   •   " + upcoming[:90])
         elif music:
             embed.set_footer(text="После трека   •   " + station[:90])
@@ -809,11 +835,11 @@ class ChangeStationModal(ui.Modal, title="Смена радиостанции"):
         query = self.station.value.strip()
         
         if query.startswith(("http://", "https://")):
-            if _classify_url(query) is False:
-                await interaction.followup.send(f"❌ URL не похож на поток.", ephemeral=True)
+            if _classify_url(query) is False or urlparse(query).path.lower().endswith(".m3u8"):
+                await interaction.followup.send(f"❌ Нужна публичная HTTP(S)-ссылка на аудиопоток.", ephemeral=True)
                 return
             ok = await self.radio_manager.play_url(interaction.guild_id, query, query, notify_channel_id=RADIO_TEXT_CHANNEL_ID)
-            if ok: await interaction.followup.send("📻 Выбран прямой поток.", ephemeral=True)
+            if ok: await interaction.followup.send("📻 Радио включится после очереди." if interaction.guild_id in self.radio_manager.music.tasks else "📻 Выбран прямой поток.", ephemeral=True)
             else: await interaction.followup.send("❌ Не удалось запустить поток.", ephemeral=True)
             await self.radio_manager.update_control_panel(interaction.guild_id)
             return
@@ -825,7 +851,7 @@ class ChangeStationModal(ui.Modal, title="Смена радиостанции"):
 
         if len(stations) == 1:
             ok = await self.radio_manager.play_url(interaction.guild_id, stations[0]["url"], stations[0]["name"], notify_channel_id=RADIO_TEXT_CHANNEL_ID)
-            if ok: await interaction.followup.send(f"📻 Выбрана станция **{stations[0]['name']}**", ephemeral=True)
+            if ok: await interaction.followup.send("📻 Станция включится после очереди." if interaction.guild_id in self.radio_manager.music.tasks else f"📻 Выбрана станция **{stations[0]['name']}**", ephemeral=True)
             else: await interaction.followup.send("❌ Не удалось запустить поток.", ephemeral=True)
             await self.radio_manager.update_control_panel(interaction.guild_id)
         else:
@@ -846,7 +872,7 @@ class StationSelect(ui.Select):
         station = self.stations[idx]
         ok = await self.radio_manager.play_url(interaction.guild_id, station["url"], station["name"], notify_channel_id=RADIO_TEXT_CHANNEL_ID)
         if ok:
-            await interaction.followup.send(f"📻 Выбрана станция **{station['name']}**", ephemeral=True)
+            await interaction.followup.send("📻 Станция включится после очереди." if interaction.guild_id in self.radio_manager.music.tasks else f"📻 Выбрана станция **{station['name']}**", ephemeral=True)
             await self.radio_manager.update_control_panel(interaction.guild_id)
             self.disabled = True
             try:

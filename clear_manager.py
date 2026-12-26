@@ -1,4 +1,5 @@
 import logging
+from staff_tools import audit
 from datetime import timedelta
 from typing import Literal
 
@@ -28,6 +29,7 @@ class ConfirmClear(discord.ui.View):
     def __init__(self, interaction, *, limit=None, after=None, author_id=None):
         super().__init__(timeout=60)
         self.owner_id = interaction.user.id
+        self.scope = "Очистка"
         self.before = discord.Object(id=interaction.id)
         self.limit = limit
         self.after = after
@@ -96,6 +98,7 @@ class ConfirmClear(discord.ui.View):
             result = f"Очистка прервана. Удалено сообщений: **{deleted}**."
         finally:
             active_channels.discard(channel.id)
+        await audit(interaction, f"/clear {self.scope} • {result}")
         if not interaction.is_expired():
             await interaction.edit_original_response(content=result)
         else:
@@ -115,6 +118,9 @@ async def prompt(interaction, scope, **filters):
         )
         return
     view = ConfirmClear(interaction, **filters)
+    view.scope = scope
+    if view.author_id:
+        view.scope = f"Автор ID {view.author_id}, с {view.after or 'начала истории'}"
     await interaction.response.send_message(
         f"**{scope}**\nКанал: {interaction.channel.mention}. Закреплённые сообщения тоже попадут под очистку.\nПодтвердите удаление в течение минуты.",
         view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
